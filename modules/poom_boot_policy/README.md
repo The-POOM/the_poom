@@ -37,6 +37,7 @@ typedef enum
 
 esp_err_t poom_boot_policy_init(void);
 esp_err_t poom_boot_policy_apply_startup_policy(void);
+bool poom_boot_policy_returned_from_game(void);
 poom_boot_target_t poom_boot_policy_get_preference(void);
 esp_err_t poom_boot_policy_set_preference(poom_boot_target_t target);
 bool poom_boot_policy_game_present(void);
@@ -61,7 +62,7 @@ When used by the app layer, the module:
 6. marks the game as present,
 7. selects the next boot target when requested.
 
-When `poom_boot_policy_boot_game()` selects `ota_1`, it also starts the LP-core exit watcher (`poom_lp_exit_watcher`). In the game, holding LEFT + A + B for 2 seconds then returns to the POOM menu. `poom_boot_policy_apply_startup_policy()` stops the watcher when the base app starts. If the watcher cannot start, the game still boots.
+When `poom_boot_policy_boot_game()` selects `ota_1`, it also starts the LP-core exit watcher (`poom_lp_exit_watcher`). In the game, holding LEFT + A + B for 2 seconds then returns to the POOM menu. `poom_boot_policy_apply_startup_policy()` stops the watcher when the base app starts, and `poom_boot_policy_returned_from_game()` then reports whether the user left a game with the combo, so the menu can reopen THE GAMER. If the watcher cannot start, the game still boots.
 
 ## Runtime Flow
 

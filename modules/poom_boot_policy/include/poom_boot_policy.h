@@ -45,6 +45,16 @@ esp_err_t poom_boot_policy_init(void);
 esp_err_t poom_boot_policy_apply_startup_policy(void);
 
 /**
+ * @brief Tells whether this boot follows a game exit through the exit combo.
+ *
+ * @details Valid after `poom_boot_policy_apply_startup_policy()`. The UI uses it to reopen the
+ *          game menu instead of the main screen.
+ *
+ * @return `true` if the user left a game with the exit combo.
+ */
+bool poom_boot_policy_returned_from_game(void);
+
+/**
  * @brief Returns the boot target for compatibility.
  *
  * @details This function no longer represents a global persistent preference; it only preserves

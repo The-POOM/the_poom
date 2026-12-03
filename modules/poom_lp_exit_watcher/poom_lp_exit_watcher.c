@@ -106,6 +106,12 @@ static uint32_t poom_lpw_delay_cycles_(void)
     return (hz / 1000U) * POOM_LPW_PERIOD_MS;
 }
 
+bool poom_lp_exit_watcher_fired(void)
+{
+    return (POOM_LPW_STATUS->magic == POOM_LPW_MAGIC) &&
+           (POOM_LPW_STATUS->state == POOM_LPW_STATE_FIRED);
+}
+
 void poom_lp_exit_watcher_stop(void)
 {
     ulp_lp_core_stop();

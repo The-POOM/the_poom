@@ -26,10 +26,11 @@ modules/poom_lp_exit_watcher/
 
 ```c
 esp_err_t poom_lp_exit_watcher_start(void);
+bool poom_lp_exit_watcher_fired(void);
 void poom_lp_exit_watcher_stop(void);
 ```
 
-`poom_boot_policy` calls `poom_lp_exit_watcher_start()` in `poom_boot_policy_boot_game()`, right before the caller restarts into the game, and `poom_lp_exit_watcher_stop()` at the start of `poom_boot_policy_apply_startup_policy()`.
+`poom_boot_policy` calls `poom_lp_exit_watcher_start()` in `poom_boot_policy_boot_game()`, right before the caller restarts into the game, and `poom_lp_exit_watcher_fired()` then `poom_lp_exit_watcher_stop()` at the start of `poom_boot_policy_apply_startup_policy()`.
 
 ## Runtime Behavior
 
@@ -37,8 +38,9 @@ void poom_lp_exit_watcher_stop(void);
 2. The LP program copies a small register-only loop to the top of LP RAM (`0x50003E00`) and jumps there.
 3. The base app restarts into the game. That is a CPU reset, which leaves the LP core running.
 4. The game overwrites the start of LP RAM with its own heap, which the loop no longer needs. A heap hands out the top of LP RAM last.
-5. Every 10 ms the loop reads the HP GPIO input register. When LEFT, A and B have been held for 2 s, it arms the LP watchdog for a full chip reset.
+5. Every 10 ms the loop reads the HP GPIO input register. When LEFT, A and B have been held for 2 s, it marks its status block as fired and arms the LP watchdog for a full chip reset.
 6. The bootloader starts the base app in `ota_0` (the `poom_boot_policy` bootloader hook already selects it after a game boot).
+7. The base app reads the fired mark (LP RAM keeps its contents across the reset), stops the watcher and opens THE GAMER menu.
 
 ```mermaid
 flowchart TD
@@ -49,7 +51,8 @@ flowchart TD
     E -- No --> E
     E -- Yes --> F[LP watchdog: full chip reset]
     F --> G[Bootloader starts ota_0]
-    G --> H[poom_lp_exit_watcher_stop]
+    G --> H[poom_lp_exit_watcher_fired + stop]
+    H --> I[Menu opens THE GAMER]
 ```
 
 ## Configuration

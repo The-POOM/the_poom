@@ -15,6 +15,8 @@
 #ifndef POOM_LP_EXIT_WATCHER_H
 #define POOM_LP_EXIT_WATCHER_H
 
+#include <stdbool.h>
+
 #include "esp_err.h"
 
 #ifdef __cplusplus
@@ -43,6 +45,16 @@ extern "C" {
  * @return Another `esp_err_t` if loading or starting the LP core failed.
  */
 esp_err_t poom_lp_exit_watcher_start(void);
+
+/**
+ * @brief Tells whether the last reset was the watcher's exit combo.
+ *
+ * The watcher marks its status block just before it resets the chip. Call this
+ * before poom_lp_exit_watcher_stop(), which clears the mark.
+ *
+ * @return `true` if the user left a game with the exit combo.
+ */
+bool poom_lp_exit_watcher_fired(void);
 
 /**
  * @brief Stops the watcher if it is running. Safe to call at every base-app

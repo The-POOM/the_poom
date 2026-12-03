@@ -49,6 +49,8 @@ static bool s_initialized = false;
 static bool s_game_present = false;
 /** @brief Indicates whether `s_game_present` already reflects a validated state. */
 static bool s_game_present_known = false;
+/** True when this boot follows a game exit through the exit combo. */
+static bool s_returned_from_game = false;
 
 static const esp_partition_t* poom_boot_policy_find_partition_(esp_partition_subtype_t subtype);
 static esp_err_t poom_boot_policy_set_boot_partition_(esp_partition_subtype_t subtype);
@@ -236,6 +238,7 @@ esp_err_t poom_boot_policy_apply_startup_policy(void)
     esp_err_t err;
 
     /* A game may have restarted into the base app with the exit watcher still running. */
+    s_returned_from_game = poom_lp_exit_watcher_fired();
     poom_lp_exit_watcher_stop();
 
     err = poom_boot_policy_init();
@@ -258,6 +261,14 @@ esp_err_t poom_boot_policy_apply_startup_policy(void)
     }
 
     return poom_boot_policy_apply_effective_boot_();
+}
+
+/**
+ * @copydoc poom_boot_policy_returned_from_game
+ */
+bool poom_boot_policy_returned_from_game(void)
+{
+    return s_returned_from_game;
 }
 
 /**
