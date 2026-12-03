@@ -11,6 +11,7 @@ idf_component_register(
         button_driver
         esp_app_format
         esp_driver_gpio
+        poom_lp_exit_watcher
         poom_secrets_store
         sd_card
 )

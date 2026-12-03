@@ -61,6 +61,8 @@ When used by the app layer, the module:
 6. marks the game as present,
 7. selects the next boot target when requested.
 
+When `poom_boot_policy_boot_game()` selects `ota_1`, it also starts the LP-core exit watcher (`poom_lp_exit_watcher`). In the game, holding LEFT + A + B for 2 seconds then returns to the POOM menu. `poom_boot_policy_apply_startup_policy()` stops the watcher when the base app starts. If the watcher cannot start, the game still boots.
+
 ## Runtime Flow
 
 ```mermaid
