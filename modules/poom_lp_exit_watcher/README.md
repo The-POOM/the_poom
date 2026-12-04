@@ -1,6 +1,6 @@
 # poom_lp_exit_watcher
 
-`poom_lp_exit_watcher` lets the user quit an external game and return to the POOM menu by holding **LEFT + A + B** for **2 seconds**. The game needs no code for this: the watcher runs on the ESP32-C5 LP core, which keeps running while the game in `ota_1` owns the HP core.
+`poom_lp_exit_watcher` lets the user quit an external game and return to the POOM menu by holding **LEFT + A + B** for **2 seconds**. The game needs no code for this: the watcher runs on the LP core of the ESP32-C5 or ESP32-C6, which keeps running while the game in `ota_1` owns the HP core.
 
 ## Purpose
 
@@ -65,3 +65,4 @@ flowchart TD
 
 - A game that fills its LP RAM heap, uses the LP core itself, or drives LEFT/A/B as outputs can stop the watcher. Power cycling still returns to the menu.
 - The exit is a full chip reset, so unsaved game progress is lost, as with a power cycle.
+- Tested on ESP32-C5 hardware. ESP32-C6 builds use the C6 register map but are not verified on hardware.

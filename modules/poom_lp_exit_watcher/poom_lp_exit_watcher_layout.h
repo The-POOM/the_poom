@@ -18,6 +18,8 @@
 
 #pragma once
 
+#include "sdkconfig.h"
+
 #ifndef __ASSEMBLER__
 #include <stdint.h>
 #endif
@@ -39,7 +41,11 @@
 
 /* Registers used by the assembly loop (checked against the SoC headers in
  * poom_lp_exit_watcher.c). */
+#if defined(CONFIG_IDF_TARGET_ESP32C6)
+#define POOM_LPW_GPIO_IN_REG 0x6009103Cu /* GPIO_IN_REG, GPIO 0-31 */
+#else
 #define POOM_LPW_GPIO_IN_REG 0x60091064u /* GPIO_IN_REG, GPIO 0-31 */
+#endif
 #define POOM_LPW_LP_WDT_BASE 0x600B1C00u /* LP_WDT_CONFIG0_REG */
 #define POOM_LPW_WDT_WKEY    0x50D83AA1u /* LP_WDT_WKEY_VALUE */
 /* EN | stage 0 = reset main system and RTC | sys/cpu reset length 3.2 us. */

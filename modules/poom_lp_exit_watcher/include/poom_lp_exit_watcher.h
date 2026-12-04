@@ -3,7 +3,7 @@
 
 /**
  * @file poom_lp_exit_watcher.h
- * @brief Quit-to-launcher for external games, run on the ESP32-C5 LP core.
+ * @brief Quit-to-launcher for external games, run on the ESP32-C5/C6 LP core.
  *
  * The launcher starts a small watcher on the LP core just before it reboots
  * into a game in `ota_1`. The LP core keeps running while the game owns the HP
