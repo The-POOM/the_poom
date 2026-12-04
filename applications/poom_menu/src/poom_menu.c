@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "sdkconfig.h"
 
@@ -1372,6 +1373,143 @@ static bool menu_order_valid_(uint8_t mode)
     }
     return true;
 }
+/*
+ * SD card backup of the menu order. NVS stays the primary copy so the menu never waits
+ * for the card; the text file brings the order back after an NVS erase or a full flash,
+ * and matches items by label so a firmware that adds or removes apps keeps the order of
+ * the items that remain.
+ */
+#define MENU_ORDER_SD_DIR  "/sdcard/poom"
+#define MENU_ORDER_SD_FILE MENU_ORDER_SD_DIR "/menu_order.txt"
+#define MENU_ORDER_SD_TMP  MENU_ORDER_SD_DIR "/menu_order.tmp"
+#define MENU_ORDER_LABEL_MAX 32
+
+/* Mounts the SD card for a short settings access; unmount only if mounted here. */
+static bool menu_order_sd_begin_(bool *mounted_here)
+{
+    *mounted_here = false;
+    if (sd_card_is_mounted()) return true;
+    if (sd_card_mount_lean() != ESP_OK) return false;
+    *mounted_here = true;
+    return true;
+}
+static void menu_order_sd_end_(bool mounted_here)
+{
+    if (mounted_here) (void)sd_card_unmount();
+}
+/* Label used in the file, without a trailing state word such as "BTN SOUND ON". */
+static void menu_order_label_key_(const char *label, char *out)
+{
+    size_t len;
+    (void)snprintf(out, MENU_ORDER_LABEL_MAX, "%s", label ? label : "");
+    len = strlen(out);
+    if (len > 3 && strcmp(&out[len - 3], " ON") == 0) out[len - 3] = '\0';
+    else if (len > 4 && strcmp(&out[len - 4], " OFF") == 0) out[len - 4] = '\0';
+}
+/* Writes every menu's current order to the SD card. Failures only cost the backup. */
+static void menu_order_backup_to_sd_(void)
+{
+    bool mounted_here;
+    bool ok = true;
+    struct stat st;
+    char key[MENU_ORDER_LABEL_MAX];
+
+    if (!menu_order_sd_begin_(&mounted_here)) {
+        ESP_LOGW("poom_menu", "Menu order SD backup skipped: no SD card");
+        return;
+    }
+    if (stat(MENU_ORDER_SD_DIR, &st) != 0) (void)mkdir(MENU_ORDER_SD_DIR, 0775);
+    FILE *f = fopen(MENU_ORDER_SD_TMP, "w");
+    if (f == NULL) {
+        ok = false;
+    } else {
+        ok = fputs("# POOM menu order backup, restored when the order in NVS is lost.\n", f) >= 0;
+        for (uint8_t mode = 0; ok && mode < MENU_ORDER_MODES; ++mode) {
+            if (s_submenus[mode].count > MENU_MAX_ITEMS || !menu_order_valid_(mode)) continue;
+            ok = fprintf(f, "[%s]\n", s_order_keys[mode]) >= 0;
+            for (uint8_t pos = 0; ok && pos < s_submenus[mode].count; ++pos) {
+                menu_order_label_key_(s_submenus[mode].items[s_order[mode][pos]].label, key);
+                ok = fprintf(f, "%s\n", key) >= 0;
+            }
+        }
+        if (fclose(f) != 0) ok = false;
+        if (ok) {
+            /* FAT cannot rename over an existing file. */
+            (void)remove(MENU_ORDER_SD_FILE);
+            ok = rename(MENU_ORDER_SD_TMP, MENU_ORDER_SD_FILE) == 0;
+        } else {
+            (void)remove(MENU_ORDER_SD_TMP);
+        }
+    }
+    if (!ok) ESP_LOGW("poom_menu", "Menu order SD backup failed");
+    menu_order_sd_end_(mounted_here);
+}
+/*
+ * Restores the modes flagged in `wanted` from the SD backup. Items found in the file keep
+ * their saved position; items the file does not name are appended in default order.
+ * Returns a mask of the restored modes and sets *sd_ok when the card could be read.
+ */
+static uint8_t menu_order_restore_from_sd_(uint8_t wanted, bool *sd_ok)
+{
+    bool mounted_here;
+    uint64_t used[MENU_ORDER_MODES] = {0};
+    uint8_t pos[MENU_ORDER_MODES] = {0};
+    uint8_t found = 0;
+    int mode = -1;
+    char line[MENU_ORDER_LABEL_MAX + 8];
+    char key[MENU_ORDER_LABEL_MAX];
+
+    *sd_ok = false;
+    if (!menu_order_sd_begin_(&mounted_here)) return 0;
+    *sd_ok = true;
+
+    FILE *f = fopen(MENU_ORDER_SD_FILE, "r");
+    if (f == NULL) f = fopen(MENU_ORDER_SD_TMP, "r");
+    if (f != NULL) {
+        while (fgets(line, sizeof(line), f) != NULL) {
+            size_t len = strlen(line);
+            while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r' || line[len - 1] == ' '))
+                line[--len] = '\0';
+            if (len == 0 || line[0] == '#') continue;
+            if (line[0] == '[' && line[len - 1] == ']') {
+                line[len - 1] = '\0';
+                mode = -1;
+                for (uint8_t m = 0; m < MENU_ORDER_MODES; ++m) {
+                    if ((wanted & (1U << m)) && s_submenus[m].count <= MENU_MAX_ITEMS &&
+                        strcmp(&line[1], s_order_keys[m]) == 0) {
+                        mode = m;
+                        found |= (uint8_t)(1U << m);
+                    }
+                }
+                continue;
+            }
+            if (mode < 0) continue;
+            for (uint8_t i = 0; i < s_submenus[mode].count; ++i) {
+                if (used[mode] & (1ULL << i)) continue;
+                menu_order_label_key_(s_submenus[mode].items[i].label, key);
+                if (strcmp(key, line) == 0) {
+                    s_order[mode][pos[mode]++] = i;
+                    used[mode] |= 1ULL << i;
+                    break;
+                }
+            }
+        }
+        (void)fclose(f);
+    }
+    menu_order_sd_end_(mounted_here);
+
+    for (uint8_t m = 0; m < MENU_ORDER_MODES; ++m) {
+        if (!(found & (1U << m))) continue;
+        for (uint8_t i = 0; i < s_submenus[m].count; ++i)
+            if (!(used[m] & (1ULL << i))) s_order[m][pos[m]++] = i;
+        if (!menu_order_valid_(m)) {
+            menu_order_defaults_(m);
+            found &= (uint8_t)~(1U << m);
+        }
+    }
+    return found;
+}
+static void menu_order_save_nvs_(uint8_t mode);
 static void menu_order_load_(void)
 {
     const esp_err_t init_err = nvs_flash_init();
@@ -1381,6 +1519,7 @@ static void menu_order_load_(void)
         return;
     }
     nvs_handle_t h;
+    uint8_t missing = 0;
     esp_err_t open_err = nvs_open("menu_order", NVS_READONLY, &h);
     bool ok = open_err == ESP_OK;
     if (!ok && open_err != ESP_ERR_NVS_NOT_FOUND)
@@ -1390,13 +1529,28 @@ static void menu_order_load_(void)
         if (ok && s_submenus[mode].count <= MENU_MAX_ITEMS) {
             size_t n = s_submenus[mode].count;
             if (nvs_get_blob(h, s_order_keys[mode], s_order[mode], &n) != ESP_OK ||
-                n != s_submenus[mode].count || !menu_order_valid_(mode))
+                n != s_submenus[mode].count || !menu_order_valid_(mode)) {
                 menu_order_defaults_(mode);
+                missing |= (uint8_t)(1U << mode);
+            }
+        } else {
+            missing |= (uint8_t)(1U << mode);
         }
     }
     if (ok) nvs_close(h);
+
+    if (missing != 0) {
+        bool sd_ok = false;
+        const uint8_t restored = menu_order_restore_from_sd_(missing, &sd_ok);
+        /* Once the card has been read, store the result in NVS so later boots skip the SD. */
+        if (sd_ok) {
+            for (uint8_t mode = 0; mode < MENU_ORDER_MODES; ++mode)
+                if (missing & (1U << mode)) menu_order_save_nvs_(mode);
+        }
+        if (restored != 0) ESP_LOGI("poom_menu", "Menu order restored from SD backup");
+    }
 }
-static void menu_order_save_(uint8_t mode)
+static void menu_order_save_nvs_(uint8_t mode)
 {
     nvs_handle_t h;
     if (mode >= MENU_ORDER_MODES || !menu_order_valid_(mode)) return;
@@ -1408,6 +1562,11 @@ static void menu_order_save_(uint8_t mode)
     }
     if (err != ESP_OK)
         ESP_LOGE("poom_menu", "Menu order save failed (%s): %s", s_order_keys[mode], esp_err_to_name(err));
+}
+static void menu_order_save_(uint8_t mode)
+{
+    menu_order_save_nvs_(mode);
+    menu_order_backup_to_sd_();
 }
 static void action_open_reorder_picker_(void)
 {
@@ -1428,8 +1587,9 @@ static void menu_order_reset_all_(void)
     for (uint8_t mode = 0; mode < MENU_ORDER_MODES; ++mode)
     {
         menu_order_defaults_(mode);
-        menu_order_save_(mode);
+        menu_order_save_nvs_(mode);
     }
+    menu_order_backup_to_sd_();
 }
 
 static uint8_t menu_order_index_(uint8_t mode, uint8_t position)
