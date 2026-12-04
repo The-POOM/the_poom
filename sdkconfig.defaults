@@ -65,3 +65,10 @@ CONFIG_MBEDTLS_ECJPAKE_C=y
 # UART
 # =========================
 CONFIG_UART_ISR_IN_IRAM=y
+
+# =========================
+# LP core: game exit watcher (modules/poom_lp_exit_watcher)
+# =========================
+CONFIG_ULP_COPROC_ENABLED=y
+CONFIG_ULP_COPROC_TYPE_LP_CORE=y
+CONFIG_ULP_COPROC_RESERVE_MEM=2048
