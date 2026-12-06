@@ -32,6 +32,10 @@
 #include "poom_scanner_core_ieee802154_isr.h"
 #include "poom_wifi_ctrl.h"
 
+#define POOM_SCANNER_CORE_IEEE802154_LOCK_TIMEOUT_MS 500U
+#define POOM_SCANNER_CORE_IEEE802154_BROADCAST_PAN 0xFFFFU
+#define POOM_SCANNER_CORE_IEEE802154_RESERVED_SHORT_FIRST 0xFFF8U
+
 typedef struct
 {
     poom_scanner_core_mode_t mode;
@@ -57,12 +61,20 @@ static SemaphoreHandle_t s_tx_done, s_tx_mutex;
 static uint8_t s_tx_frame[128];
 static volatile bool s_tx_pending, s_tx_ok;
 static bool s_callbacks_owned;
+static uint8_t s_original_eui[8];
+static bool s_identity_overridden;
+static bool s_auto_ack_mode;
+static uint16_t s_saved_pan_id, s_saved_short_address;
+static bool s_saved_promiscuous;
+/** @brief Record TX completion and wake the transmitting task from the ISR.
+ * @param ok True when the radio reported a successful transmission.
+ * @note The transmitting task restores reception outside interrupt context.
+ */
 static void IRAM_ATTR ieee_tx_complete_(bool ok)
 {
     BaseType_t woken = pdFALSE;
     s_tx_ok = ok;
     s_tx_pending = false;
-    if(s_sc.mode == POOM_SCANNER_CORE_MODE_IEEE802154) (void)esp_ieee802154_receive();
     if(s_tx_done) xSemaphoreGiveFromISR(s_tx_done, &woken);
     if(woken) portYIELD_FROM_ISR();
 }
@@ -871,6 +883,7 @@ static esp_err_t poom_scanner_core_start_ieee802154_internal_(uint32_t hop_ms)
     s_tx_mutex = xSemaphoreCreateMutexStatic(&s_tx_mutex_storage);
     if(!s_tx_done || !s_tx_mutex) return ESP_ERR_NO_MEM;
     s_tx_pending = false;
+    s_auto_ack_mode = false;
     esp_ieee802154_event_cb_list_t callbacks = {
         .tx_done_cb = ieee_tx_done_, .tx_failed_cb = ieee_tx_failed_,
         .tx_sfd_done_cb = ieee_tx_sfd_
@@ -891,12 +904,18 @@ static esp_err_t poom_scanner_core_start_ieee802154_internal_(uint32_t hop_ms)
 
     uint8_t eui64[8] = {0};
     uint8_t eui64_rev[8] = {0};
-    (void)esp_read_mac(eui64, ESP_MAC_IEEE802154);
+    status = esp_read_mac(eui64, ESP_MAC_IEEE802154);
+    if(status != ESP_OK)
+        return status;
     for(int i = 0; i < 8; i++)
     {
         eui64_rev[7 - i] = eui64[i];
     }
-    (void)esp_ieee802154_set_extended_address(eui64_rev);
+    status = esp_ieee802154_set_extended_address(eui64_rev);
+    if(status != ESP_OK)
+        return status;
+    memcpy(s_original_eui, eui64_rev, sizeof(s_original_eui));
+    s_identity_overridden = false;
 
     (void)esp_ieee802154_receive();
     return poom_scanner_core_start_hop_timer_(hop_ms);
@@ -959,7 +978,7 @@ esp_err_t poom_scanner_core_ieee802154_set_channel(uint8_t channel)
     if(channel && (channel < 11 || channel > 26)) return ESP_ERR_INVALID_ARG;
     if(!s_tx_mutex || xSemaphoreTake(s_tx_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return ESP_ERR_TIMEOUT;
     esp_err_t result = ESP_OK;
-    if(s_sc.mode != POOM_SCANNER_CORE_MODE_IEEE802154 || s_tx_pending) result = ESP_ERR_INVALID_STATE;
+    if(s_sc.mode != POOM_SCANNER_CORE_MODE_IEEE802154 || s_tx_pending || s_auto_ack_mode) result = ESP_ERR_INVALID_STATE;
     else if(channel) {
         result = esp_ieee802154_set_channel(channel);
         if(result == ESP_OK) {
@@ -981,7 +1000,7 @@ esp_err_t poom_scanner_core_ieee802154_transmit(const uint8_t* frame, size_t len
     if(!frame || length == 0 || length > 125) return ESP_ERR_INVALID_ARG;
     if(!s_tx_mutex || xSemaphoreTake(s_tx_mutex, pdMS_TO_TICKS(500)) != pdTRUE) return ESP_ERR_TIMEOUT;
     esp_err_t result = ESP_ERR_INVALID_STATE;
-    if(s_sc.mode == POOM_SCANNER_CORE_MODE_IEEE802154 && s_ieee_fixed_channel && !s_tx_pending)
+    if(s_sc.mode == POOM_SCANNER_CORE_MODE_IEEE802154 && s_ieee_fixed_channel && !s_tx_pending && !s_auto_ack_mode)
     {
         while(xSemaphoreTake(s_tx_done, 0) == pdTRUE) { }
         s_tx_frame[0] = (uint8_t)(length + 2);
@@ -1001,9 +1020,113 @@ esp_err_t poom_scanner_core_ieee802154_transmit(const uint8_t* frame, size_t len
 #endif
 }
 
+esp_err_t poom_scanner_core_ieee802154_set_identity(const uint8_t* address)
+{
+#if defined(CONFIG_IDF_TARGET_ESP32C5) || defined(CONFIG_IDF_TARGET_ESP32C6)
+    if(!s_tx_mutex || xSemaphoreTake(s_tx_mutex, pdMS_TO_TICKS(POOM_SCANNER_CORE_IEEE802154_LOCK_TIMEOUT_MS)) != pdTRUE)
+        return ESP_ERR_TIMEOUT;
+    esp_err_t result = ESP_ERR_INVALID_STATE;
+    if(s_sc.mode == POOM_SCANNER_CORE_MODE_IEEE802154 && !s_tx_pending && !s_auto_ack_mode)
+    {
+        result = esp_ieee802154_set_extended_address(address ? address : s_original_eui);
+        if(result == ESP_OK)
+            s_identity_overridden = address != NULL &&
+                memcmp(address, s_original_eui, sizeof(s_original_eui)) != 0;
+    }
+    xSemaphoreGive(s_tx_mutex);
+    return result;
+#else
+    (void)address;
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
+}
+
+#if defined(CONFIG_IDF_TARGET_ESP32C5) || defined(CONFIG_IDF_TARGET_ESP32C6)
+/**
+ * Restore the receiver configuration while the transmit mutex is held.
+ * @return ESP_OK on restoration, or the first driver error.
+ */
+static esp_err_t poom_scanner_core_auto_ack_restore_(void)
+{
+    esp_err_t result = esp_ieee802154_sleep();
+    if(result != ESP_OK)
+        return result;
+    result = esp_ieee802154_set_promiscuous(s_saved_promiscuous);
+    if(result == ESP_OK)
+        result = esp_ieee802154_set_panid(s_saved_pan_id);
+    if(result == ESP_OK)
+        result = esp_ieee802154_set_short_address(s_saved_short_address);
+    if(result == ESP_OK)
+        result = esp_ieee802154_receive();
+    if(result == ESP_OK)
+        s_auto_ack_mode = false;
+    return result;
+}
+#endif
+
+esp_err_t poom_scanner_core_ieee802154_auto_ack_start(uint16_t pan_id,
+                                                       uint16_t short_address)
+{
+#if defined(CONFIG_IDF_TARGET_ESP32C5) || defined(CONFIG_IDF_TARGET_ESP32C6)
+    if(pan_id == POOM_SCANNER_CORE_IEEE802154_BROADCAST_PAN ||
+       short_address >= POOM_SCANNER_CORE_IEEE802154_RESERVED_SHORT_FIRST)
+        return ESP_ERR_INVALID_ARG;
+#if CONFIG_IEEE802154_MULTI_PAN_ENABLE
+    /* Other enabled PAN interfaces could also generate automatic ACKs. */
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
+    if(!s_tx_mutex || xSemaphoreTake(s_tx_mutex, pdMS_TO_TICKS(POOM_SCANNER_CORE_IEEE802154_LOCK_TIMEOUT_MS)) != pdTRUE)
+        return ESP_ERR_TIMEOUT;
+    esp_err_t result = ESP_ERR_INVALID_STATE;
+    if(s_sc.mode == POOM_SCANNER_CORE_MODE_IEEE802154 && s_ieee_fixed_channel &&
+       !s_tx_pending && !s_auto_ack_mode && !s_identity_overridden &&
+       esp_ieee802154_get_promiscuous())
+    {
+        s_saved_pan_id = esp_ieee802154_get_panid();
+        s_saved_short_address = esp_ieee802154_get_short_address();
+        s_saved_promiscuous = esp_ieee802154_get_promiscuous();
+        s_auto_ack_mode = true;
+        result = esp_ieee802154_sleep();
+        if(result == ESP_OK)
+            result = esp_ieee802154_set_panid(pan_id);
+        if(result == ESP_OK)
+            result = esp_ieee802154_set_short_address(short_address);
+        if(result == ESP_OK)
+            result = esp_ieee802154_set_promiscuous(false);
+        if(result == ESP_OK)
+            result = esp_ieee802154_receive();
+        if(result != ESP_OK)
+            (void)poom_scanner_core_auto_ack_restore_();
+    }
+    xSemaphoreGive(s_tx_mutex);
+    return result;
+#else
+    (void)pan_id;
+    (void)short_address;
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
+}
+
+esp_err_t poom_scanner_core_ieee802154_auto_ack_stop(void)
+{
+#if defined(CONFIG_IDF_TARGET_ESP32C5) || defined(CONFIG_IDF_TARGET_ESP32C6)
+    if(!s_tx_mutex || xSemaphoreTake(s_tx_mutex, pdMS_TO_TICKS(POOM_SCANNER_CORE_IEEE802154_LOCK_TIMEOUT_MS)) != pdTRUE)
+        return ESP_ERR_TIMEOUT;
+    esp_err_t result = ESP_OK;
+    if(s_auto_ack_mode)
+        result = s_sc.mode == POOM_SCANNER_CORE_MODE_IEEE802154
+                     ? poom_scanner_core_auto_ack_restore_() : ESP_ERR_INVALID_STATE;
+    xSemaphoreGive(s_tx_mutex);
+    return result;
+#else
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
+}
+
 esp_err_t poom_scanner_core_stop(void)
 {
     const poom_scanner_core_mode_t prev_mode = s_sc.mode;
+    esp_err_t stop_status = ESP_OK;
 #if defined(CONFIG_IDF_TARGET_ESP32C5) || defined(CONFIG_IDF_TARGET_ESP32C6)
     const bool tx_locked = prev_mode == POOM_SCANNER_CORE_MODE_IEEE802154 && s_tx_mutex &&
                            xSemaphoreTake(s_tx_mutex, portMAX_DELAY) == pdTRUE;
@@ -1028,6 +1151,24 @@ esp_err_t poom_scanner_core_stop(void)
     {
 #if defined(CONFIG_IDF_TARGET_ESP32C5) || defined(CONFIG_IDF_TARGET_ESP32C6)
         (void)esp_ieee802154_sleep();
+        if(s_auto_ack_mode)
+        {
+            stop_status = esp_ieee802154_set_panid(s_saved_pan_id);
+            esp_err_t address_status = esp_ieee802154_set_short_address(s_saved_short_address);
+            if(stop_status == ESP_OK)
+                stop_status = address_status;
+            if(stop_status == ESP_OK)
+                s_auto_ack_mode = false;
+        }
+        if(s_identity_overridden)
+        {
+            esp_err_t identity_status = s_tx_pending ? ESP_ERR_INVALID_STATE :
+                esp_ieee802154_set_extended_address(s_original_eui);
+            if(stop_status == ESP_OK)
+                stop_status = identity_status;
+            if(identity_status == ESP_OK)
+                s_identity_overridden = false;
+        }
         (void)esp_ieee802154_set_rx_when_idle(false);
         (void)esp_ieee802154_set_promiscuous(false);
 #if CONFIG_ESP_COEX_SW_COEXIST_ENABLE && CONFIG_SOC_IEEE802154_SUPPORTED
@@ -1045,7 +1186,7 @@ esp_err_t poom_scanner_core_stop(void)
 
     s_sc.current_channel = 0U;
     poom_scanner_core_wifi_air_free_();
-    return ESP_OK;
+    return stop_status;
 }
 
 // ============================================================================

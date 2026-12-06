@@ -380,7 +380,7 @@ bool poom_ble_detector_parse(const uint8_t *adv_data,
                                      "Axon");
     }
 
-    poom_ble_recon_decode_parts_(adv_data, adv_len, NULL, 0U, out_record);
+    poom_ble_recon_decode_parts(adv_data, adv_len, NULL, 0U, out_record);
     out_record->primary_adv_length = (uint8_t)adv_len;
     return true;
 }
@@ -404,7 +404,7 @@ bool poom_ble_detector_parse_parts(const uint8_t *adv_data, size_t adv_len,
             memcpy(out_record->name, response.name, sizeof(out_record->name));
         }
         memcpy(out_record->adv_data + adv_len, response_data, response_len);
-        poom_ble_recon_decode_parts_(adv_data, adv_len, response_data, response_len, out_record);
+        poom_ble_recon_decode_parts(adv_data, adv_len, response_data, response_len, out_record);
     }
     out_record->adv_data_length = (uint8_t)(adv_len + response_len);
     out_record->primary_adv_length = (uint8_t)adv_len;

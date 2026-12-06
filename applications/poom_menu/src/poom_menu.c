@@ -85,6 +85,8 @@
 #include "menu_ir_identify.h"
 #include "menu_remote_suite.h"
 #include "menu_wifi_detector.h"
+#include "menu_zigbee_isolation.h"
+#include "menu_zigbee_recon.h"
 #include "poom_breakout.h"
 
 #include "freertos/FreeRTOS.h"
@@ -99,8 +101,6 @@
 #include "nvs_flash.h"
 #include "esp_log.h"
 #include "sd_card.h"
-
-#define MENU_BUTTON_PRESS_DOWN 0U
 
 #ifndef BUTTON_SINGLE_CLICK
 #define BUTTON_SINGLE_CLICK 4
@@ -164,7 +164,6 @@ typedef struct
 static TaskHandle_t s_menu_task = NULL;
 static bool s_detached = false;
 static bool s_input_subscribed = false;
-static bool s_ignore_exit_b_click;
 
 static volatile poom_menu_screen_t s_screen = POOM_MENU_SCREEN_MAIN;
 
@@ -318,6 +317,7 @@ static void detach_menu_(void)
  */
 static void on_menu_resume_(const poom_sbus_msg_t *msg, void *user)
 {
+    (void)msg;
     (void)user;
 
     if (!s_detached)
@@ -325,10 +325,6 @@ static void on_menu_resume_(const poom_sbus_msg_t *msg, void *user)
         return;
     }
 
-    /* These IR apps handle B on press-down. Its click can arrive after resume. */
-    s_ignore_exit_b_click = msg && msg->len == 1 &&
-                            (((const uint8_t*)msg->data)[0] == MENU_IR_IDENTIFY_RESUME_TOKEN ||
-                             ((const uint8_t*)msg->data)[0] == MENU_REMOTE_SUITE_RESUME_TOKEN);
     s_detached = false;
     if (!s_input_subscribed)
     {
@@ -587,6 +583,24 @@ static void action_poomgotchi_(void)
     vTaskDelay(pdMS_TO_TICKS(180U));
     menu_poomgotchi_show();
 }
+
+#if CONFIG_SOC_IEEE802154_SUPPORTED && CONFIG_IEEE802154_ENABLED
+/** @brief Open the authorized Zigbee reconnaissance and testing application. */
+static void action_zigbee_pentest_(void)
+{
+    detach_menu_();
+    vTaskDelay(pdMS_TO_TICKS(180U));
+    menu_zigbee_recon_show();
+}
+
+/** @brief Open the bounded Zigbee ACK laboratory test. */
+static void action_zigbee_isolation_(void)
+{
+    detach_menu_();
+    vTaskDelay(pdMS_TO_TICKS(180U));
+    menu_zigbee_isolation_show();
+}
+#endif
 
 /**
  * @brief Internal helper for `action_pcap_snf`.
@@ -1263,6 +1277,10 @@ static const poom_menu_item_t s_apps_beast[] = {
     {"WARDRIVING NODE", action_wardrive_node_},
     {"SCAN NET", action_arp_},
     {"SECURITY AUDIT", action_security_audit_},
+#if CONFIG_SOC_IEEE802154_SUPPORTED && CONFIG_IEEE802154_ENABLED
+    {"ZB PENTEST", action_zigbee_pentest_},
+    {"ZB ACK TEST", action_zigbee_isolation_},
+#endif
 
 #if CONFIG_ZB_ENABLED
     {"CLI ZIGBEE", action_cli_zigbee_},
@@ -1851,19 +1869,6 @@ static void on_button_any_(const poom_sbus_msg_t *msg, void *user)
 
     button_event_msg_t ev;
     memcpy(&ev, msg->data, sizeof(ev));
-
-    if (s_ignore_exit_b_click && ev.button == BUTTON_B)
-    {
-        if (ev.event == MENU_BUTTON_PRESS_DOWN)
-        {
-            s_ignore_exit_b_click = false;
-        }
-        else if (ev.event == BUTTON_SINGLE_CLICK)
-        {
-            s_ignore_exit_b_click = false;
-            return;
-        }
-    }
 
     if (ev.event != BUTTON_SINGLE_CLICK)
     {

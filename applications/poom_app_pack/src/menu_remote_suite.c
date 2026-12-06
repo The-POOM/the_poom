@@ -4,6 +4,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -17,6 +18,7 @@
 #include "freertos/task.h"
 #include "input_events.h"
 #include "ir_file.h"
+#include "menu_ir_list_view.h"
 #include "poom_sbus.h"
 #include "poom_ui_keyboard.h"
 #include "sd_card.h"
@@ -24,6 +26,7 @@
 #define SOURCE_DIR SD_CARD_PATH "/ir/remotes"
 #define LAYOUT_DIR SD_CARD_PATH "/ir/suite"
 #define SUITE_SLOTS 11U
+#define SUITE_VISIBLE_LIST_ROWS 4U
 #define SUITE_A_SLOT 8U
 #define SUITE_B_SLOT 9U
 #define SUITE_AB_SLOT 10U
@@ -46,7 +49,7 @@
 
 static void resume_menu(void)
 {
-    const uint8_t token = MENU_REMOTE_SUITE_RESUME_TOKEN;
+    const uint8_t token = 1U;
     poom_sbus_publish("poom/menu/resume", &token, sizeof(token), pdMS_TO_TICKS(100));
 }
 
@@ -67,6 +70,7 @@ typedef struct
 static StaticQueue_t s_queue_storage;
 static uint8_t s_queue_data[12 * sizeof(suite_key_t)];
 static QueueHandle_t s_keys;
+static atomic_bool s_list_controls;
 
 static const char* const slot_names[SUITE_SLOTS] = {
     "POOM D-PAD UP", "POOM D-PAD DOWN", "POOM D-PAD LEFT", "POOM D-PAD RIGHT",
@@ -76,10 +80,12 @@ static const char* const slot_names[SUITE_SLOTS] = {
 
 static void button_callback(const poom_sbus_msg_t* msg, void* context)
 {
-    if(msg->len < sizeof(button_event_msg_t)) return;
+    if(!msg || msg->len < sizeof(button_event_msg_t)) return;
     button_event_msg_t event;
     memcpy(&event, msg->data, sizeof(event));
-    if(event.event != PRESS_DOWN && (event.event != PRESS_UP || (event.button != BUTTON_A && event.button != BUTTON_B))) return;
+    const bool list_click = event.event == BUTTON_SINGLE_CLICK && atomic_load(&s_list_controls);
+    if(event.event != PRESS_DOWN && !list_click &&
+       (event.event != PRESS_UP || (event.button != BUTTON_A && event.button != BUTTON_B))) return;
 
     const suite_key_t key = {.button = event.button, .event = event.event};
     if(xQueueSend(context, &key, 0) != pdPASS && event.button == BUTTON_B)
@@ -130,10 +136,7 @@ static void text_at(int16_t x, int16_t y, const char* text)
 
 static void header(const char* title)
 {
-    poom_arduboy_clear();
-    poom_arduboy_set_text_size(1);
-    text_at(2, 2, title);
-    poom_arduboy_fill_rect(0, 0, ARDUBOY_WIDTH, 11, INVERT);
+    menu_ir_list_header(title);
 }
 
 static void notice(const char* title, const char* text)
@@ -142,41 +145,69 @@ static void notice(const char* title, const char* text)
     text_at(0, 25, text);
     text_at(0, 56, "A:OK         B:BACK");
     poom_arduboy_display();
-    uint8_t key;
-    do { key = next_press(); } while(key != BUTTON_A && key != BUTTON_B);
+    /* A notice may exit the application; consume the complete click before
+     * the main menu is subscribed again, just like a normal list selection. */
+    atomic_store(&s_list_controls, true);
+    xQueueReset(s_keys);
+    uint32_t armed = 0U;
+    while(true)
+    {
+        suite_key_t key = next_key();
+        if(key.button != BUTTON_A && key.button != BUTTON_B) continue;
+        if(key.event == PRESS_DOWN)
+            armed |= 1U << key.button;
+        else if(key.event == BUTTON_SINGLE_CLICK && (armed & (1U << key.button)))
+            break;
+    }
+    atomic_store(&s_list_controls, false);
+    xQueueReset(s_keys);
 }
 
-typedef const char* (*label_fn_t)(const void* context, unsigned index);
-
-static int pick(const char* title, unsigned count, unsigned selected, label_fn_t label, const void* context)
+/** Display a standard list; return its selected index or -1 on cancellation. */
+static int pick(const char* title, unsigned count, unsigned selected,
+                menu_ir_list_label_fn_t label, const void* context)
 {
-    size_t scroll = 0;
-    unsigned first = selected > 2 ? selected - 2 : 0;
+    if(!label || count == 0U || selected >= count) return -1;
+    unsigned first = selected >= SUITE_VISIBLE_LIST_ROWS ? selected - SUITE_VISIBLE_LIST_ROWS + 1U : 0U;
+    uint32_t armed = 0U;
+    TickType_t selection_tick = xTaskGetTickCount();
+    atomic_store(&s_list_controls, true);
+    xQueueReset(s_keys);
     while(true)
     {
         if(selected < first) first = selected;
-        else if(selected - first >= 3) first = selected - 2;
-        header(title);
-        for(unsigned row = 0; row < 3 && first + row < count; ++row)
+        else if(selected - first >= SUITE_VISIBLE_LIST_ROWS) first = selected - SUITE_VISIBLE_LIST_ROWS + 1U;
+        const uint32_t elapsed = (uint32_t)(xTaskGetTickCount() - selection_tick) * portTICK_PERIOD_MS;
+        menu_ir_list_draw(title, count, selected, first, SUITE_VISIBLE_LIST_ROWS,
+                           elapsed, label, context);
+        suite_key_t key;
+        if(xQueueReceive(s_keys, &key, pdMS_TO_TICKS(MENU_IR_LIST_SCROLL_STEP_MS)) != pdPASS)
+            continue;
+        if(key.button > BUTTON_DOWN) continue;
+        if(key.event == PRESS_DOWN)
         {
-            const unsigned i = first + row;
-            const int16_t y = (int16_t)(16 + row * 12);
-            char text[20];
-            const char* name = label(context, i);
-            snprintf(text, sizeof(text), "%.19s", name + (i == selected ? scroll : 0));
-            if(i == selected) text_at(0, y, ">");
-            text_at(12, y, text);
+            armed |= 1U << key.button;
+            continue;
         }
-        text_at(0, 56, "A:SELECT     B:BACK");
-        poom_arduboy_display();
-        switch(next_press())
+        if(key.event != BUTTON_SINGLE_CLICK || !(armed & (1U << key.button))) continue;
+        armed &= ~(1U << key.button);
+        switch(key.button)
         {
-            case BUTTON_UP: selected = (selected + count - 1) % count; scroll = 0; break;
-            case BUTTON_DOWN: selected = (selected + 1) % count; scroll = 0; break;
-            case BUTTON_LEFT: if(scroll) --scroll; break;
-            case BUTTON_RIGHT: if(scroll + 19 < strlen(label(context, selected))) ++scroll; break;
-            case BUTTON_A: return (int)selected;
-            case BUTTON_B: return -1;
+            case BUTTON_UP:
+                if(selected > 0U) { --selected; selection_tick = xTaskGetTickCount(); }
+                break;
+            case BUTTON_DOWN:
+                if(selected + 1U < count) { ++selected; selection_tick = xTaskGetTickCount(); }
+                break;
+            case BUTTON_RIGHT:
+            case BUTTON_A:
+                atomic_store(&s_list_controls, false);
+                xQueueReset(s_keys);
+                return (int)selected;
+            case BUTTON_B:
+                atomic_store(&s_list_controls, false);
+                xQueueReset(s_keys);
+                return -1;
             default: break;
         }
     }

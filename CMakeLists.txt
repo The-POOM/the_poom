@@ -11,7 +11,7 @@ cmake_minimum_required(VERSION 3.16)
 #
 set(POOM_FIRMWARE_VERSION "")
 set(POOM_FW_VERSION "1.0")
-set(POOM_FW_RELEASE "18")
+set(POOM_FW_RELEASE "19")
 
 if(DEFINED ENV{POOM_FIRMWARE_VERSION} AND NOT "$ENV{POOM_FIRMWARE_VERSION}" STREQUAL "")
     set(POOM_FIRMWARE_VERSION "$ENV{POOM_FIRMWARE_VERSION}")
@@ -100,6 +100,7 @@ set(MODULES
     poom_sbus
     poom_host_sniffer_transport
     poom_ieee802154_sniffer
+    poom_zigbee
     poom_scanner_core
     poom_sniffer_device
     poom_uart_sniffer
@@ -177,6 +178,7 @@ set(POOM_MODULE_DIRS
     ${CMAKE_SOURCE_DIR}/modules/poom_sbus
     ${CMAKE_SOURCE_DIR}/modules/poom_host_sniffer_transport
     ${CMAKE_SOURCE_DIR}/modules/poom_ieee802154_sniffer
+    ${CMAKE_SOURCE_DIR}/modules/poom_zigbee
     ${CMAKE_SOURCE_DIR}/modules/poom_scanner_core
     ${CMAKE_SOURCE_DIR}/modules/poom_secrets_store
     ${CMAKE_SOURCE_DIR}/modules/poom_sniffer_device

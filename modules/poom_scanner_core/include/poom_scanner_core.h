@@ -110,6 +110,29 @@ esp_err_t poom_scanner_core_start_ieee802154(uint32_t hop_ms);
 esp_err_t poom_scanner_core_ieee802154_set_channel(uint8_t channel);
 /** Send an 802.15.4 frame without FCS while the scanner is fixed to a channel. */
 esp_err_t poom_scanner_core_ieee802154_transmit(const uint8_t* frame, size_t length);
+/**
+ * @brief Override the receiver EUI-64 or restore its saved address.
+ * @param address Eight bytes in driver order, or NULL to restore.
+ * @return ESP_OK on success, otherwise a radio, state or timeout error.
+ * @note Task context only. Do not change identity during a network operation.
+ * The scanner attempts restoration on stop; check its return value.
+ */
+esp_err_t poom_scanner_core_ieee802154_set_identity(const uint8_t* address);
+/**
+ * @brief Enable exclusive hardware auto-ACK with a selected PAN and short address.
+ * @param pan_id Non-broadcast PAN identifier to configure on the receiver.
+ * @param short_address Unicast receiver short address to configure.
+ * @return ESP_OK if configured; otherwise a state, driver or timeout error.
+ * @warning Transmits automatically. Filtering and ACK generation are performed
+ * by hardware, not restricted to data frames. Use only on authorized networks.
+ * A fixed channel is required. Normal TX, channel and identity changes are
+ * rejected until @ref poom_scanner_core_ieee802154_auto_ack_stop succeeds.
+ * Configurations with multi-PAN support enabled are rejected.
+ */
+esp_err_t poom_scanner_core_ieee802154_auto_ack_start(uint16_t pan_id,
+                                                       uint16_t short_address);
+/** @brief Disable auto-ACK and restore the saved PAN, address and promiscuity. */
+esp_err_t poom_scanner_core_ieee802154_auto_ack_stop(void);
 
 /**
  * @brief Stop scanning and release radio resources.

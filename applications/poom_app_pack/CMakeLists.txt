@@ -11,7 +11,10 @@ list(REMOVE_ITEM POOM_APP_PACK_SRCS
 list(APPEND POOM_APP_PACK_SRCS
     "${COMPONENT_DIR}/src/menu_tv_off.c"
     "${COMPONENT_DIR}/src/menu_ir_identify.c"
+    "${COMPONENT_DIR}/src/menu_ir_list_view.c"
     "${COMPONENT_DIR}/src/menu_remote_suite.c"
+    "${COMPONENT_DIR}/src/menu_zigbee_recon.c"
+    "${COMPONENT_DIR}/src/menu_zigbee_isolation.c"
     "${COMPONENT_DIR}/src/menu_spectrum.c"
     "${COMPONENT_DIR}/src/menu_device_inspector.c"
     "${COMPONENT_DIR}/src/menu_wifi_observer.c"
@@ -66,6 +69,7 @@ set(POOM_APP_PACK_REQUIRES
     poom_drone
     poom_drone_emul
     poom_ieee802154_sniffer
+    poom_zigbee
     poom_web
     poom_edge_impulse
     poom_fw_update

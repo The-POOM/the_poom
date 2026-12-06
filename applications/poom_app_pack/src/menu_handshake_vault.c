@@ -14,6 +14,8 @@
 
 #include <dirent.h>
 #include <stdbool.h>
+#include <stdatomic.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -22,8 +24,11 @@
 #include "Arduboy2.h"
 #include "button_driver.h"
 #include "esp_netif.h"
+#include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "input_events.h"
 #include "menu_handshake_crack.h"
@@ -48,6 +53,11 @@
 #define HV2_INFO_MS            (2600U)
 #define HV2_VISIBLE_ROWS       (4U)
 #define HV2_SCAN_MAX           (16U)   /* networks shown by Scan for Network */
+#define HV2_BUTTON_QUEUE_LEN   (12U)
+#define HV2_MENU_FIRST_Y       (16)
+#define HV2_MENU_ROW_HEIGHT    (10)
+#define HV2_MENU_HIGHLIGHT_H   (9)
+#define HV2_MENU_TEXT_X        (2)
 
 typedef enum
 {
@@ -71,7 +81,14 @@ static bool s_buttons_subscribed = false;
 static volatile hv2_screen_t s_screen = HV2_MENU;
 static uint8_t s_menu_sel = 0U;
 
-static poom_wifi_profile_t s_profiles[POOM_WIFI_PROFILE_MAX];
+typedef struct
+{
+    poom_wifi_profile_t profiles[POOM_WIFI_PROFILE_MAX];
+    char scan_ssid[HV2_SCAN_MAX][POOM_WIFI_PROFILE_SSID_CAP];
+    bool scan_secure[HV2_SCAN_MAX];
+} hv2_session_t;
+
+static hv2_session_t *s_session;
 static uint16_t s_profile_count = 0U;
 static uint16_t s_profile_sel = 0U;
 static uint16_t s_profile_window = 0U;
@@ -82,7 +99,7 @@ static char s_connect_pass[POOM_WIFI_PROFILE_PASS_CAP];
 static uint32_t s_connect_start_ms = 0U;
 static bool s_link_registered = false;
 
-static volatile bool s_have_ip = false;
+static atomic_bool s_have_ip;
 static char s_ip[20] = {0};
 static char s_token[33] = {0};
 static bool s_serving = false;
@@ -93,8 +110,6 @@ static volatile bool s_launch_crack = false;
 /* Export connect-source chooser + Scan for Network state. */
 static uint8_t s_export_sel = 0U; /* 0 = Saved Profiles, 1 = Scan for Network */
 static volatile bool s_scan_pending = false;
-static char s_scan_ssid[HV2_SCAN_MAX][POOM_WIFI_PROFILE_SSID_CAP];
-static bool s_scan_secure[HV2_SCAN_MAX];
 static uint16_t s_scan_count = 0U;
 static uint16_t s_scan_sel = 0U;
 static uint16_t s_scan_window = 0U;
@@ -104,6 +119,20 @@ static char s_pending_pass[POOM_WIFI_PROFILE_PASS_CAP];
 
 static char s_info[40] = {0};
 static uint32_t s_info_until_ms = 0U;
+static hv2_screen_t s_info_return = HV2_MENU;
+static hv2_screen_t s_connect_return = HV2_EXPORT_MENU;
+static StaticQueue_t s_button_queue_storage;
+static uint8_t s_button_queue_data[HV2_BUTTON_QUEUE_LEN * sizeof(uint8_t)];
+static QueueHandle_t s_button_queue;
+typedef enum
+{
+    HV2_SCAN_IDLE,
+    HV2_SCAN_ACTIVE,
+    HV2_SCAN_CANCELLED,
+} hv2_scan_state_t;
+static atomic_int s_scan_state;
+static StaticSemaphore_t s_scan_mutex_storage;
+static SemaphoreHandle_t s_scan_mutex;
 
 static void hv2_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx);
 static void hv2_draw_(void);
@@ -113,14 +142,6 @@ static void hv2_draw_(void);
 static uint32_t hv2_now_ms_(void)
 {
     return (uint32_t)(esp_timer_get_time() / 1000LL);
-}
-
-static void hv2_wake_(void)
-{
-    if (s_task != NULL)
-    {
-        (void)xTaskNotifyGive(s_task);
-    }
 }
 
 /* Handshakes live on the SD card; make sure it is mounted before we read or
@@ -165,21 +186,30 @@ static void hv2_wifi_evt_cb_(const poom_wifi_ctrl_evt_info_t *info, void *user_c
     if ((info != NULL) && (info->evt == POOM_WIFI_CTRL_EVT_STA_GOT_IP))
     {
         (void)snprintf(s_ip, sizeof(s_ip), IPSTR, IP2STR(&info->ip));
-        s_have_ip = true;
-        hv2_wake_();
+        atomic_store(&s_have_ip, true);
     }
+}
+
+static void hv2_info_to_(const char *msg, hv2_screen_t return_screen)
+{
+    (void)snprintf(s_info, sizeof(s_info), "%.39s", (msg != NULL) ? msg : "");
+    s_info_until_ms = hv2_now_ms_() + HV2_INFO_MS;
+    s_info_return = return_screen;
+    s_screen = HV2_INFO;
 }
 
 static void hv2_info_(const char *msg)
 {
-    (void)snprintf(s_info, sizeof(s_info), "%.39s", (msg != NULL) ? msg : "");
-    s_info_until_ms = hv2_now_ms_() + HV2_INFO_MS;
-    s_screen = HV2_INFO;
+    hv2_info_to_(msg, HV2_EXPORT_MENU);
 }
 
 /* Stop the server and fully release the private Wi-Fi link. */
 static void hv2_teardown_link_(void)
 {
+    if (s_scan_mutex != NULL)
+    {
+        (void)xSemaphoreTake(s_scan_mutex, portMAX_DELAY);
+    }
     if (s_serving)
     {
         poom_hs_transfer_stop();
@@ -194,6 +224,10 @@ static void hv2_teardown_link_(void)
     s_have_ip = false;
     s_ip[0] = '\0';
     s_token[0] = '\0';
+    if (s_scan_mutex != NULL)
+    {
+        (void)xSemaphoreGive(s_scan_mutex);
+    }
 }
 
 static void hv2_request_connect_(const char *ssid, const char *pass)
@@ -211,7 +245,7 @@ static void hv2_request_connect_(const char *ssid, const char *pass)
  * transfer-over-Wi-Fi join). */
 static void hv2_begin_export_(void)
 {
-    poom_wifi_profile_store_load(s_profiles, POOM_WIFI_PROFILE_MAX, &s_profile_count);
+    poom_wifi_profile_store_load(s_session->profiles, POOM_WIFI_PROFILE_MAX, &s_profile_count);
     s_export_sel = 0U;
     s_screen = HV2_EXPORT_MENU;
 }
@@ -234,6 +268,11 @@ static void hv2_start_saved_(void)
  * on the task (shows "Scanning..." first). */
 static void hv2_scan_run_(void)
 {
+    if (atomic_load(&s_scan_state) == HV2_SCAN_CANCELLED)
+    {
+        s_screen = HV2_EXPORT_MENU;
+        return;
+    }
     if (!poom_hs_link_owned())
     {
         (void)poom_wifi_ctrl_set_promiscuous(false);
@@ -254,7 +293,13 @@ static void hv2_scan_run_(void)
 
     wifi_scan_config_t cfg = {0};
     cfg.show_hidden = false;
-    if (esp_wifi_scan_start(&cfg, true) != ESP_OK)
+    esp_err_t scan_result = atomic_load(&s_scan_state) == HV2_SCAN_CANCELLED
+                                ? ESP_FAIL : esp_wifi_scan_start(&cfg, true);
+    if (atomic_load(&s_scan_state) == HV2_SCAN_CANCELLED)
+    {
+        return;
+    }
+    if (scan_result != ESP_OK)
     {
         hv2_teardown_link_();
         hv2_info_("Scan failed");
@@ -281,7 +326,7 @@ static void hv2_scan_run_(void)
         bool dup = false;
         for (uint16_t j = 0U; j < s_scan_count; j++)
         {
-            if (strcmp(s_scan_ssid[j], ssid) == 0)
+            if (strcmp(s_session->scan_ssid[j], ssid) == 0)
             {
                 dup = true;
                 break;
@@ -291,8 +336,8 @@ static void hv2_scan_run_(void)
         {
             continue;
         }
-        (void)snprintf(s_scan_ssid[s_scan_count], POOM_WIFI_PROFILE_SSID_CAP, "%s", ssid);
-        s_scan_secure[s_scan_count] = (recs[i].authmode != WIFI_AUTH_OPEN);
+        (void)snprintf(s_session->scan_ssid[s_scan_count], POOM_WIFI_PROFILE_SSID_CAP, "%s", ssid);
+        s_session->scan_secure[s_scan_count] = (recs[i].authmode != WIFI_AUTH_OPEN);
         s_scan_count++;
     }
 
@@ -311,9 +356,9 @@ static void hv2_scan_run_(void)
  * the save prompt (open). */
 static void hv2_pick_scanned_(void)
 {
-    (void)snprintf(s_pending_ssid, sizeof(s_pending_ssid), "%s", s_scan_ssid[s_scan_sel]);
+    (void)snprintf(s_pending_ssid, sizeof(s_pending_ssid), "%s", s_session->scan_ssid[s_scan_sel]);
     s_pending_pass[0] = '\0';
-    if (s_scan_secure[s_scan_sel])
+    if (s_session->scan_secure[s_scan_sel])
     {
         poom_ui_keyboard_init(&s_kb, s_pending_pass, sizeof(s_pending_pass), "WIFI PASSWORD");
         s_screen = HV2_PASSWORD;
@@ -329,10 +374,17 @@ static void hv2_finish_scanned_(bool save)
 {
     if (save)
     {
-        (void)poom_wifi_profile_store_add_or_update(
-            s_profiles, &s_profile_count, POOM_WIFI_PROFILE_MAX,
+        esp_err_t result = poom_wifi_profile_store_add_or_update(
+            s_session->profiles, &s_profile_count, POOM_WIFI_PROFILE_MAX,
             s_pending_ssid, (s_pending_pass[0] != '\0') ? s_pending_pass : NULL);
+        if (result != ESP_OK)
+        {
+            poom_wifi_profile_store_load(s_session->profiles, POOM_WIFI_PROFILE_MAX, &s_profile_count);
+            hv2_info_to_("Save failed", HV2_SAVE);
+            return;
+        }
     }
+    s_connect_return = HV2_SCAN_LIST;
     hv2_request_connect_(s_pending_ssid, s_pending_pass);
 }
 
@@ -353,12 +405,12 @@ static void hv2_draw_menu_(void)
     hv2_draw_header_("HANDSHAKE VAULT");
     for (uint8_t i = 0U; i < 2U; i++)
     {
-        int16_t y = (int16_t)(18 + (i * 12U));
-        poom_arduboy_set_cursor(6, y);
+        int16_t y = (int16_t)(HV2_MENU_FIRST_Y + (i * HV2_MENU_ROW_HEIGHT));
+        poom_arduboy_set_cursor(HV2_MENU_TEXT_X, y);
         (void)poom_arduboy_print(items[i]);
         if (i == s_menu_sel)
         {
-            poom_arduboy_fill_rect(0, (int16_t)(y - 2), ARDUBOY_WIDTH, 11, INVERT);
+            poom_arduboy_fill_rect(0, (int16_t)(y - 1), ARDUBOY_WIDTH, HV2_MENU_HIGHLIGHT_H, INVERT);
         }
     }
     poom_arduboy_set_cursor(2, 54);
@@ -379,7 +431,7 @@ static void hv2_draw_pick_(void)
         }
         int16_t y = (int16_t)(14 + (i * 10U));
         poom_arduboy_set_cursor(3, y);
-        (void)snprintf(l, sizeof(l), "%.20s", s_profiles[idx].ssid);
+        (void)snprintf(l, sizeof(l), "%.20s", s_session->profiles[idx].ssid);
         (void)poom_arduboy_print(l);
         if (idx == s_profile_sel)
         {
@@ -459,12 +511,12 @@ static void hv2_draw_export_menu_(void)
     hv2_draw_header_("EXPORT: CONNECT");
     for (uint8_t i = 0U; i < 2U; i++)
     {
-        int16_t y = (int16_t)(18 + (i * 12U));
-        poom_arduboy_set_cursor(6, y);
+        int16_t y = (int16_t)(HV2_MENU_FIRST_Y + (i * HV2_MENU_ROW_HEIGHT));
+        poom_arduboy_set_cursor(HV2_MENU_TEXT_X, y);
         (void)poom_arduboy_print(items[i]);
         if (i == s_export_sel)
         {
-            poom_arduboy_fill_rect(0, (int16_t)(y - 2), ARDUBOY_WIDTH, 11, INVERT);
+            poom_arduboy_fill_rect(0, (int16_t)(y - 1), ARDUBOY_WIDTH, HV2_MENU_HIGHLIGHT_H, INVERT);
         }
     }
     poom_arduboy_set_cursor(2, 54);
@@ -492,19 +544,26 @@ static void hv2_draw_scan_list_(void)
             break;
         }
         int16_t y = (int16_t)(14 + (i * 10U));
-        poom_arduboy_set_cursor(3, y);
-        (void)snprintf(l, sizeof(l), "%s%.18s",
-                       s_scan_secure[idx] ? "*" : " ", s_scan_ssid[idx]);
+        poom_arduboy_set_cursor(2, y);
+        (void)snprintf(l, sizeof(l), "%.19s", s_session->scan_ssid[idx]);
         (void)poom_arduboy_print(l);
         if (idx == s_scan_sel)
         {
             poom_arduboy_fill_rect(0, (int16_t)(y - 1), ARDUBOY_WIDTH, 9, INVERT);
         }
     }
-    poom_arduboy_set_cursor(2, 56);
-    (void)snprintf(l, sizeof(l), "%u/%u A:JOIN B:BACK",
-                   (unsigned)(s_scan_sel + 1U), (unsigned)s_scan_count);
-    (void)poom_arduboy_print(l);
+    if (s_scan_window > 0U)
+    {
+        poom_arduboy_fill_triangle(124, 12, 120, 16, 127, 16, WHITE);
+    }
+    if (s_scan_window + HV2_VISIBLE_ROWS < s_scan_count)
+    {
+        poom_arduboy_fill_triangle(120, 48, 127, 48, 124, 52, WHITE);
+    }
+    poom_arduboy_set_cursor(0, 56);
+    (void)poom_arduboy_print(F("A:SELECT"));
+    poom_arduboy_set_cursor(72, 56);
+    (void)poom_arduboy_print(F("B:BACK"));
     poom_arduboy_display();
 }
 
@@ -546,6 +605,19 @@ static void hv2_draw_(void)
 
 /* ---- lifecycle ----------------------------------------------------------- */
 
+/* Release the session, including cached credentials, before leaving Vault. */
+static void hv2_free_session_(void)
+{
+    if (s_session != NULL)
+    {
+        explicit_bzero(s_session, sizeof(*s_session));
+        free(s_session);
+        s_session = NULL;
+    }
+    explicit_bzero(s_connect_pass, sizeof(s_connect_pass));
+    explicit_bzero(s_pending_pass, sizeof(s_pending_pass));
+}
+
 static void hv2_exit_(void)
 {
     TaskHandle_t current = xTaskGetCurrentTaskHandle();
@@ -560,6 +632,7 @@ static void hv2_exit_(void)
         (void)poom_sbus_unsubscribe_cb("input/button", hv2_button_cb_, "menu_hs_vault");
         s_buttons_subscribed = false;
     }
+    hv2_free_session_();
 
     if (s_task != NULL)
     {
@@ -593,6 +666,39 @@ static void hv2_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
     {
         return;
     }
+
+    int expected_scan_state = HV2_SCAN_ACTIVE;
+    if (ev.button == BUTTON_B && s_scan_mutex != NULL)
+    {
+        (void)xSemaphoreTake(s_scan_mutex, portMAX_DELAY);
+    }
+    if (ev.button == BUTTON_B &&
+        atomic_compare_exchange_strong(&s_scan_state, &expected_scan_state, HV2_SCAN_CANCELLED))
+    {
+        (void)esp_wifi_scan_stop();
+        (void)xSemaphoreGive(s_scan_mutex);
+        return;
+    }
+    if (ev.button == BUTTON_B && s_scan_mutex != NULL)
+    {
+        (void)xSemaphoreGive(s_scan_mutex);
+    }
+    if (ev.button == BUTTON_B && expected_scan_state == HV2_SCAN_CANCELLED)
+    {
+        return;
+    }
+    if (s_button_queue != NULL)
+    {
+        const uint8_t button = ev.button;
+        (void)xQueueSend(s_button_queue, &button, 0);
+    }
+}
+
+/* All navigation and link teardown run on the Vault task. */
+static void hv2_handle_button_(uint8_t button)
+{
+    button_event_msg_t ev = {0};
+    ev.button = button;
 
     switch (s_screen)
     {
@@ -635,6 +741,7 @@ static void hv2_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
             }
             else
             {
+                atomic_store(&s_scan_state, HV2_SCAN_ACTIVE);
                 s_scan_pending = true; /* scan runs on the task */
                 s_screen = HV2_SCANNING;
             }
@@ -701,7 +808,7 @@ static void hv2_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
     case HV2_PICK:
         if (ev.button == BUTTON_B)
         {
-            s_screen = HV2_MENU;
+            s_screen = HV2_EXPORT_MENU;
         }
         else if (ev.button == BUTTON_UP)
         {
@@ -727,8 +834,9 @@ static void hv2_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         }
         else if (ev.button == BUTTON_A)
         {
-            hv2_request_connect_(s_profiles[s_profile_sel].ssid,
-                                 s_profiles[s_profile_sel].pass);
+            s_connect_return = HV2_PICK;
+            hv2_request_connect_(s_session->profiles[s_profile_sel].ssid,
+                                 s_session->profiles[s_profile_sel].pass);
         }
         break;
 
@@ -736,7 +844,8 @@ static void hv2_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         if (ev.button == BUTTON_B)
         {
             hv2_teardown_link_();
-            s_screen = HV2_MENU;
+            s_connect_pending = false;
+            s_screen = s_connect_return;
         }
         break;
 
@@ -752,11 +861,10 @@ static void hv2_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
     default:
         if (ev.button == BUTTON_B)
         {
-            s_screen = HV2_MENU;
+            s_screen = s_info_return;
         }
         break;
     }
-    hv2_wake_();
 }
 
 static void hv2_task_(void *arg)
@@ -784,6 +892,7 @@ static void hv2_task_(void *arg)
                 (void)poom_sbus_unsubscribe_cb("input/button", hv2_button_cb_, "menu_hs_vault");
                 s_buttons_subscribed = false;
             }
+            hv2_free_session_();
             s_active = false;
             s_task = NULL;
             vTaskDelay(pdMS_TO_TICKS(60));
@@ -797,6 +906,14 @@ static void hv2_task_(void *arg)
             s_scan_pending = false;
             hv2_draw_();       /* show "Scanning..." before the blocking scan */
             hv2_scan_run_();   /* blocking; advances to HV2_SCAN_LIST or an info */
+            (void)xSemaphoreTake(s_scan_mutex, portMAX_DELAY);
+            bool scan_cancelled = atomic_exchange(&s_scan_state, HV2_SCAN_IDLE) == HV2_SCAN_CANCELLED;
+            (void)xSemaphoreGive(s_scan_mutex);
+            if (scan_cancelled)
+            {
+                hv2_teardown_link_();
+                s_screen = HV2_EXPORT_MENU;
+            }
         }
 
         if (s_connect_pending)
@@ -821,7 +938,7 @@ static void hv2_task_(void *arg)
             if (rc != ESP_OK)
             {
                 hv2_teardown_link_();
-                hv2_info_("Connect failed");
+                hv2_info_to_("Connect failed", s_connect_return);
             }
             else
             {
@@ -849,7 +966,7 @@ static void hv2_task_(void *arg)
             else if ((hv2_now_ms_() - s_connect_start_ms) >= HV2_CONNECT_TIMEOUT_MS)
             {
                 hv2_teardown_link_();
-                hv2_info_("Join timeout");
+                hv2_info_to_("Join timeout", s_connect_return);
             }
         }
 
@@ -861,11 +978,15 @@ static void hv2_task_(void *arg)
 
         if ((s_screen == HV2_INFO) && (hv2_now_ms_() >= s_info_until_ms))
         {
-            s_screen = HV2_MENU;
+            s_screen = s_info_return;
         }
 
         hv2_draw_();
-        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(HV2_REFRESH_MS));
+        uint8_t button;
+        if (xQueueReceive(s_button_queue, &button, pdMS_TO_TICKS(HV2_REFRESH_MS)) == pdTRUE)
+        {
+            hv2_handle_button_(button);
+        }
     }
 
     s_task = NULL;
@@ -894,13 +1015,40 @@ void menu_handshake_vault_show(void)
     s_export_sel = 0U;
     s_scan_pending = false;
     s_scan_count = 0U;
+    atomic_store(&s_scan_state, HV2_SCAN_IDLE);
+    s_connect_return = HV2_EXPORT_MENU;
+    s_session = heap_caps_calloc(1U, sizeof(*s_session), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_session == NULL)
+    {
+        s_session = calloc(1U, sizeof(*s_session));
+    }
+    if (s_session == NULL)
+    {
+        hv2_exit_();
+        return;
+    }
+    s_button_queue = xQueueCreateStatic(HV2_BUTTON_QUEUE_LEN, sizeof(uint8_t),
+                                        s_button_queue_data, &s_button_queue_storage);
+    s_scan_mutex = xSemaphoreCreateMutexStatic(&s_scan_mutex_storage);
+    if (s_button_queue == NULL || s_scan_mutex == NULL)
+    {
+        hv2_exit_();
+        return;
+    }
 
     if (!s_buttons_subscribed)
     {
-        (void)poom_sbus_subscribe_cb("input/button", hv2_button_cb_, "menu_hs_vault");
+        if (!poom_sbus_subscribe_cb("input/button", hv2_button_cb_, "menu_hs_vault"))
+        {
+            hv2_exit_();
+            return;
+        }
         s_buttons_subscribed = true;
     }
 
-    (void)xTaskCreate(hv2_task_, "menu_hs_vault", HV2_TASK_STACK, NULL,
-                      HV2_TASK_PRIO, &s_task);
+    if (xTaskCreate(hv2_task_, "menu_hs_vault", HV2_TASK_STACK, NULL,
+                    HV2_TASK_PRIO, &s_task) != pdPASS)
+    {
+        hv2_exit_();
+    }
 }

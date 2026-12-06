@@ -1,3 +1,82 @@
+## POOM 1.0.19
+
+### ZIGBEE EXPANSION & COMMUNITY UPDATE
+
+- A major firmware update introducing native Zigbee and IEEE 802.15.4 research and security testing capabilities, alongside new community-developed applications and improvements.
+
+### ZIGBEE — NETWORK RESEARCH & SECURITY TESTING
+
+- **ZB PENTEST:** Added Zigbee network discovery, device inspection, topology analysis, frame monitoring, join activity, key management and PCAP capture.
+- Includes MAC Association, ZDO Ping, Rejoin Testing, Device Discovery, Replay Lab, Lab Suite and Bulb Suite.
+- **ZB ACK TEST:** Dedicated application for evaluating IEEE 802.15.4 acknowledgment behavior.
+- Supports channels 11–26, channel hopping, persistent device inventories and experimental 6LoWPAN recognition.
+- **This is just the beginning of Zigbee on POOM!** Developers, researchers and enthusiasts are invited to contribute new features, protocol research, improvements and experimental tools to help grow the Zigbee ecosystem.
+
+### INFRARED — NEW APPLICATIONS
+
+- **IR DISCOVERY:** Discover compatible infrared remote profiles by testing commands and evaluating device responses.
+  - Supports discovery using actions such as Mute and Power On.
+  - Includes response confirmation, candidate review and profile selection.
+  - Saves compatible remote profiles for later use.
+  - Uses an indexed infrared database stored on the microSD card.
+- **REMOTE SUITE:** Create and manage personalized infrared remote controls using existing IR profiles.
+  - Supports creating, opening, editing and deleting custom remotes.
+  - Assign infrared commands to POOM buttons and button combinations.
+  - Supports compatible `.ir` profiles stored on the microSD card.
+  - Includes a consistent interface shared with IR Discovery.
+
+### HANDSHAKE VAULT — CAPTURE MANAGEMENT
+
+- Added **HANDSHAKE VAULT**, a dedicated entry point for managing Wi-Fi handshake captures and accessing existing handshake analysis capabilities.
+- Added wireless file export through a local web interface.
+- Supports exporting `.22000` and `.pcap` capture files.
+- Includes Wi-Fi network selection and saved connection profile management.
+- Local HTTP file transfers are intended for use on trusted networks.
+
+### WIFI DETECTOR — HANDSHAKE CAPTURE IMPROVEMENTS
+
+- Added contextual handshake capture directly from selected Wi-Fi clients.
+- Added capture status information and retry options.
+- Improved dual-band handling when candidates are discovered across multiple Wi-Fi bands.
+- Added direct integration with the existing handshake analyzer, preserving the previous discovery context.
+- Includes optional active security testing capabilities for authorized environments, disabled by default when starting targeted captures.
+
+### POOMGOTCHI — DUAL-BAND & SESSION IMPROVEMENTS
+
+- Added selectable Wi-Fi scanning modes:
+  - **2.4 GHz:** Focus on 2.4 GHz networks.
+  - **DUAL BAND:** Discover targets across 2.4 GHz and 5 GHz networks.
+- Added real-time session statistics without interrupting capture operations.
+- Improved network history management and duplicate target filtering.
+- Improved target handling to continue processing available networks when a capture cannot be started.
+- Added new animations and refined capture timing and active testing behavior.
+
+### IR UNIVERSAL — IMPROVEMENTS
+
+- Refactored infrared file parsing to share functionality with IR Discovery and Remote Suite.
+- Maintained support for decoded and RAW infrared signals from compatible `.ir` files.
+- Increased the maximum number of commands per IR file from **48 to 255**.
+- Introduced dynamic command-list allocation to improve memory efficiency.
+
+### SYSTEM IMPROVEMENTS
+
+- Improved radio resource management for Zigbee and IEEE 802.15.4 operations.
+- Added persistent storage for Zigbee device inventories and labels.
+- Improved memory management across infrared applications.
+- Improved Wi-Fi capture workflows, session management and application navigation.
+- Expanded microSD integration for infrared profiles and network capture management.
+
+### SPECIAL THANKS
+
+- Special thanks to **[@michellemendezp](https://github.com/michellemendezp)** for her research, technical support and contributions to the development of POOM's Zigbee library.
+- Special thanks to **[@l3allzh4ck](https://github.com/l3allzh4ck)** for the new infrared applications, Handshake Vault and improvements to Wi-Fi Detector, Poomgotchi and IR Universal.
+- Thanks to everyone testing, reporting issues, sharing knowledge and contributing to the continued development of POOM.
+
+**Let's keep building, experimenting and pushing POOM forward together!**
+
+**POOM keeps evolving thanks to its community!**
+
+
 ## POOM 1.0.18
 
 ### COMMUNITY UPDATE — THE BEAST EXPANSION

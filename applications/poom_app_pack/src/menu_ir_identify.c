@@ -18,6 +18,7 @@
 #include "freertos/task.h"
 #include "input_events.h"
 #include "ir_file.h"
+#include "menu_ir_list_view.h"
 #include "poom_sbus.h"
 #include "poom_ui_keyboard.h"
 #include "sd_card.h"
@@ -32,6 +33,7 @@
 #define HOLD_FLAG 0x80U
 #define PROFILE_DOWN 0x20U
 #define PROFILE_UP 0x40U
+#define LIST_PRESS_DOWN 0x20U
 #define MAX_PROFILES 4096U
 #define HOLD_MS 2000U
 #define REPAIR_BATCH 3U
@@ -47,15 +49,12 @@ static void line_at(unsigned row, const char* text)
 
 static void draw_header(const char* title)
 {
-    poom_arduboy_clear();
-    poom_arduboy_set_text_size(1);
-    line_at(2, title);
-    poom_arduboy_fill_rect(0, 0, ARDUBOY_WIDTH, 11, INVERT);
+    menu_ir_list_header(title);
 }
 
 static void resume_menu(void)
 {
-    const uint8_t token = MENU_IR_IDENTIFY_RESUME_TOKEN;
+    const uint8_t token = 1U;
     poom_sbus_publish("poom/menu/resume", &token, sizeof(token), pdMS_TO_TICKS(100));
 }
 
@@ -135,11 +134,23 @@ static StaticQueue_t s_button_storage;
 static uint8_t s_button_data[8];
 static QueueHandle_t s_buttons;
 static atomic_bool s_profile_controls;
+static atomic_bool s_list_controls;
 static void button_callback(const poom_sbus_msg_t* msg, void* context)
 {
-    if(msg->len < sizeof(button_event_msg_t)) return;
+    if(!msg || msg->len < sizeof(button_event_msg_t)) return;
     button_event_msg_t event;
     memcpy(&event, msg->data, sizeof(event));
+    if(atomic_load(&s_list_controls))
+    {
+        if(event.event != PRESS_DOWN && event.event != BUTTON_SINGLE_CLICK) return;
+        const uint8_t key = event.button | (event.event == PRESS_DOWN ? LIST_PRESS_DOWN : 0U);
+        if(xQueueSend(context, &key, 0) != pdPASS && event.button == BUTTON_B)
+        {
+            xQueueReset(context);
+            (void)xQueueSend(context, &key, 0);
+        }
+        return;
+    }
     const bool hold_key = event.button == BUTTON_A || event.button == BUTTON_LEFT ||
                           event.button == BUTTON_RIGHT;
     if(hold_key && atomic_load(&s_profile_controls))
@@ -151,7 +162,10 @@ static void button_callback(const poom_sbus_msg_t* msg, void* context)
         }
         return;
     }
-    if(event.event != PRESS_DOWN) return;
+    /* B can terminate the application: consume its click before resuming the
+     * menu. Other controls retain immediate press/hold handling. */
+    if(event.button == BUTTON_B ? event.event != BUTTON_SINGLE_CLICK : event.event != PRESS_DOWN)
+        return;
     if(event.button == BUTTON_B)
     {
         if(xQueueSendToFront(context, &event.button, 0) != pdPASS)
@@ -206,27 +220,56 @@ static void message(const char* title, const char* text, const char* footer)
     poom_arduboy_display();
 }
 
+/** Return one label from a caller-owned array. */
+static const char* list_label_(const void* context, unsigned index)
+{
+    return ((const char* const*)context)[index];
+}
+
+/** Show a POOM-style list and return the selected index, or -1 on cancellation. */
 static int choose(const char* title, const char* const* entries, unsigned count, unsigned selected)
 {
+    if(!entries || count == 0U || selected >= count) return -1;
+    unsigned first = selected >= MENU_IR_LIST_ROWS ? selected - MENU_IR_LIST_ROWS + 1U : 0U;
+    uint32_t armed = 0U;
+    TickType_t selection_tick = xTaskGetTickCount();
+    atomic_store(&s_list_controls, true);
+    xQueueReset(s_buttons);
     while(true)
     {
-        draw_header(title);
-        for(unsigned i = 0; i < count; ++i)
+        if(selected < first) first = selected;
+        else if(selected - first >= MENU_IR_LIST_ROWS)
+            first = selected - MENU_IR_LIST_ROWS + 1U;
+        const uint32_t elapsed = (uint32_t)(xTaskGetTickCount() - selection_tick) * portTICK_PERIOD_MS;
+        menu_ir_list_draw(title, count, selected, first, MENU_IR_LIST_ROWS,
+                           elapsed, list_label_, entries);
+        const uint8_t key = button(pdMS_TO_TICKS(MENU_IR_LIST_SCROLL_STEP_MS));
+        if(key == NO_BUTTON) continue;
+        if(key & LIST_PRESS_DOWN)
         {
-            const int16_t row = (int16_t)(16 + (count == 4 ? 10 : 12) * i);
-            line_at(row, i == selected ? ">" : " ");
-            poom_arduboy_set_cursor(12, row);
-            poom_arduboy_print(entries[i]);
+            const uint8_t button_id = key & (uint8_t)~LIST_PRESS_DOWN;
+            if(button_id <= BUTTON_DOWN) armed |= 1U << button_id;
+            continue;
         }
-        line_at(56, "A:SELECT  B:BACK");
-        poom_arduboy_display();
-
-        switch(button(portMAX_DELAY))
+        if(key > BUTTON_DOWN || !(armed & (1U << key))) continue;
+        armed &= ~(1U << key);
+        switch(key)
         {
-            case BUTTON_UP: selected = (selected + count - 1) % count; break;
-            case BUTTON_DOWN: selected = (selected + 1) % count; break;
-            case BUTTON_A: return (int)selected;
-            case BUTTON_B: return -1;
+            case BUTTON_UP:
+                if(selected > 0U) { --selected; selection_tick = xTaskGetTickCount(); }
+                break;
+            case BUTTON_DOWN:
+                if(selected + 1U < count) { ++selected; selection_tick = xTaskGetTickCount(); }
+                break;
+            case BUTTON_RIGHT:
+            case BUTTON_A:
+                atomic_store(&s_list_controls, false);
+                xQueueReset(s_buttons);
+                return (int)selected;
+            case BUTTON_B:
+                atomic_store(&s_list_controls, false);
+                xQueueReset(s_buttons);
+                return -1;
             default: break;
         }
     }
@@ -577,46 +620,28 @@ static bool pick_actual_action(char* action)
         "Channel Up", "Channel Down", "Power", "Power On", "Power Off", "Type action"
     };
     const unsigned count = sizeof(options) / sizeof(options[0]);
-    unsigned selected = 0;
     while(true)
     {
-        draw_header("ACTUAL TV ACTION");
-        for(unsigned i = 0; i < 3; ++i)
+        const int selected = choose("ACTUAL TV ACTION", options, count, 0U);
+        if(selected < 0) return false;
+        if((unsigned)selected != count - 1U)
         {
-            const unsigned option = (selected + count + i - 1) % count;
-            const int16_t row = (int16_t)(16 + 12 * i);
-            line_at(row, i == 1 ? ">" : " ");
-            poom_arduboy_set_cursor(12, row);
-            poom_arduboy_print(options[option]);
+            snprintf(action, IR_FILE_NAME_SIZE, "%s", options[selected]);
+            return true;
         }
-        line_at(56, "A:SELECT     B:BACK");
-        poom_arduboy_display();
-        switch(button(portMAX_DELAY))
+        poom_ui_keyboard_t keyboard;
+        poom_ui_keyboard_init(&keyboard, action, IR_FILE_NAME_SIZE, "TV ACTION");
+        while(true)
         {
-            case BUTTON_UP: selected = (selected + count - 1) % count; break;
-            case BUTTON_DOWN: selected = (selected + 1) % count; break;
-            case BUTTON_B: return false;
-            case BUTTON_A:
-                if(selected != count - 1)
-                {
-                    snprintf(action, IR_FILE_NAME_SIZE, "%s", options[selected]);
-                    return true;
-                }
-                poom_ui_keyboard_t keyboard;
-                poom_ui_keyboard_init(&keyboard, action, IR_FILE_NAME_SIZE, "TV ACTION");
-                while(true)
-                {
-                    poom_ui_keyboard_draw(&keyboard);
-                    const uint8_t key = button(portMAX_DELAY);
-                    if(key == BUTTON_B) return false;
-                    if(poom_ui_keyboard_handle_button(&keyboard, key) == POOM_UI_KEYBOARD_ACTION_ACCEPT)
-                    {
-                        char normalized[IR_FILE_NAME_SIZE];
-                        action_key(normalized, action);
-                        if(normalized[0]) return true;
-                    }
-                }
-            default: break;
+            poom_ui_keyboard_draw(&keyboard);
+            const uint8_t key = button(portMAX_DELAY);
+            if(key == BUTTON_B) return false;
+            if(poom_ui_keyboard_handle_button(&keyboard, key) == POOM_UI_KEYBOARD_ACTION_ACCEPT)
+            {
+                char normalized[IR_FILE_NAME_SIZE];
+                action_key(normalized, action);
+                if(normalized[0]) return true;
+            }
         }
     }
 }
