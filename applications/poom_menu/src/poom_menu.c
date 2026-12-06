@@ -12,6 +12,7 @@
 
 #include "button_driver.h"
 #include "input_events.h"
+#include "poom_boot_policy.h"
 #include "poom_menu_assets.h"
 #include "poom_sbus.h"
 
@@ -169,6 +170,8 @@ static volatile poom_menu_screen_t s_screen = POOM_MENU_SCREEN_MAIN;
 
 static volatile uint8_t s_arrow_tick = 0;
 static volatile uint8_t s_mode_index = 0;
+/** Index of THE GAMER in the main menu (see poom_menu_icons.cpp). */
+#define POOM_MENU_MODE_GAMER 2U
 static volatile uint8_t s_flash_timer = 0;
 
 static volatile uint8_t s_sub_mode = 0;
@@ -2115,6 +2118,13 @@ void app_poom_menu_principal(void)
 #if CONFIG_IDF_TARGET_ESP32C5
     power_load_timeout_();
 #endif
+
+    /* Leaving a game with the exit combo lands back in THE GAMER, not the main screen. */
+    if (poom_boot_policy_returned_from_game())
+    {
+        s_mode_index = POOM_MENU_MODE_GAMER;
+        enter_submenu_();
+    }
 
     (void)xTaskCreate(menu_task_, "poom_menu", 4096, NULL, 5, &s_menu_task);
 

@@ -26,6 +26,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs.h"
+#include "poom_lp_exit_watcher.h"
 #include "poom_secrets_store.h"
 #include "sd_card.h"
 
@@ -48,6 +49,8 @@ static bool s_initialized = false;
 static bool s_game_present = false;
 /** @brief Indicates whether `s_game_present` already reflects a validated state. */
 static bool s_game_present_known = false;
+/** True when this boot follows a game exit through the exit combo. */
+static bool s_returned_from_game = false;
 
 static const esp_partition_t* poom_boot_policy_find_partition_(esp_partition_subtype_t subtype);
 static esp_err_t poom_boot_policy_set_boot_partition_(esp_partition_subtype_t subtype);
@@ -232,7 +235,13 @@ esp_err_t poom_boot_policy_init(void)
  */
 esp_err_t poom_boot_policy_apply_startup_policy(void)
 {
-    esp_err_t err = poom_boot_policy_init();
+    esp_err_t err;
+
+    /* A game may have restarted into the base app with the exit watcher still running. */
+    s_returned_from_game = poom_lp_exit_watcher_fired();
+    poom_lp_exit_watcher_stop();
+
+    err = poom_boot_policy_init();
 
     if(err != ESP_OK)
     {
@@ -252,6 +261,14 @@ esp_err_t poom_boot_policy_apply_startup_policy(void)
     }
 
     return poom_boot_policy_apply_effective_boot_();
+}
+
+/**
+ * @copydoc poom_boot_policy_returned_from_game
+ */
+bool poom_boot_policy_returned_from_game(void)
+{
+    return s_returned_from_game;
 }
 
 /**
@@ -645,7 +662,20 @@ esp_err_t poom_boot_policy_boot_game(void)
         return ESP_ERR_NOT_FOUND;
     }
 
-    return poom_boot_policy_set_boot_partition_(ESP_PARTITION_SUBTYPE_APP_OTA_1);
+    err = poom_boot_policy_set_boot_partition_(ESP_PARTITION_SUBTYPE_APP_OTA_1);
+    if(err != ESP_OK)
+    {
+        return err;
+    }
+
+    /* Holding the exit combo in the game returns to POOM; the game still starts if this fails. */
+    err = poom_lp_exit_watcher_start();
+    if(err != ESP_OK)
+    {
+        POOM_BOOT_POLICY_PRINTF_W("exit watcher not started: %s", esp_err_to_name(err));
+    }
+
+    return ESP_OK;
 }
 
 /**
