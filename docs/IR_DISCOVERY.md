@@ -49,20 +49,36 @@ For direct button shortcuts, import the saved Flipper file in [Remote Suite](REM
 
 ## Find an aircon
 
-Aircon remotes send the whole state (power, mode, temperature and fan) in every press, so aircon discovery needs no SD database. POOM builds each brand's frame itself and sends one safe state: **on, Cool, 24 °C, fan speed 1**.
+Aircon remotes send the whole state (power, mode, temperature, fan and airflow) in every press, so aircon discovery needs no SD database. POOM builds each brand's frame itself and sends one safe state: **on, Cool, 24 °C, fan speed 1**.
 
 1. Open **THE ZEN → IR DISCOVERY**, select **Aircon**, then **Sweep all brands**. Aim the POOM at the aircon and press **A**.
 2. POOM sends the safe state once per brand protocol, 1.5 seconds apart. Press **A** as soon as the aircon beeps or starts. **B** stops the sweep.
 3. POOM then asks you to test the last two brands one at a time. Press **A** to send and answer **YES**, **REPEAT** or **NO**. If nothing matches, choose **SLOW RETRY** for a 3-second gap, **RESTART**, or **PICK MY BRAND** to test one brand directly. **Pick my brand** in the first menu does the same.
 4. On a match, select **SAVE** and name the remote. It is saved under `/ir/suite/<name>.ir` and opens from **REMOTE SUITE → OPEN REMOTE**, or straight away with **Open remote**.
 
-The aircon remote shows the mode icon, the temperature in large digits and the fan level on one screen, with the remote's name in the title bar. **Left/Right** picks mode, temperature or fan; **Up/Down** changes it. Changes are only sent when you press **A**. Tap **B** to turn the aircon off. Hold **B** for one second to exit. Every opening starts at Cool, 24 °C, fan 1.
+The aircon remote shows the mode icon, the temperature in large digits and the fan level on one screen, with the remote's name in the title bar. Brands that can aim the air add a second row: up/down airflow on the left and left/right airflow on the right. **Left/Right** picks mode, temperature, fan or airflow; **Up/Down** changes it. Changes are only sent when you press **A**. Tap **B** to turn the aircon off. Hold **B** for one second to exit. Every opening starts at Cool, 24 °C, fan 1, with the airflow the brand's own remote sends by default.
 
 Supported protocols: Daikin, Mitsubishi Electric, Mitsubishi Heavy Industries (**Mitsu Heavy** for 152-bit SRK…ZS-style remotes, **Mitsu Heavy 2** for 88-bit SRK…ZJ-style remotes), Fujitsu, Panasonic, LG, Toshiba, Midea/Coolix (also used by many rebadged units), Gree, Samsung and Haier (YR-W02-style remotes).
 
 The Mitsubishi Heavy, Samsung and Haier encoders have not yet been tried on a unit. Their frames were checked byte for byte against public CC0 remote captures in [Flipper-IRDB](https://github.com/Lucaslhm/Flipper-IRDB). Hisense, Kelon, Hitachi, TCL, Carrier and Kelvinator are not included: the public captures found either use a power button that toggles (which a safe sweep cannot use), are single-button codes rather than full state, or could not be decoded with confidence.
 
-Fan speeds map to the brand's low, medium and high steps, plus **AUTO**. A saved aircon remote stores only the protocol name, never IR timings.
+Each brand shows as many fan bars as its remote has fixed speeds, plus **AUTO** above the top speed:
+
+| Brand | Fan speeds | Up/down airflow | Left/right airflow |
+| --- | --- | --- | --- |
+| Daikin, Panasonic, Toshiba | 5 | Daikin: swing or fixed. Panasonic: auto or five positions | Daikin: swing or fixed |
+| Mitsubishi Electric | 4 | Auto, swing or five positions | Swing, wide or five positions |
+| Mitsu Heavy | 4 | Swing, fixed or five positions | Swing, fixed, 3D or five positions |
+| Mitsu Heavy 2 | 3 | Swing, fixed or five positions | Swing, fixed, 3D or five positions |
+| Fujitsu | 3 | Swing or fixed | Swing or fixed |
+| Gree | 3 | Swing, fixed or five positions | — |
+| LG, Midea/Coolix, Samsung, Haier | 3 | — | — |
+
+A saved aircon remote stores only the protocol name, never IR timings.
+
+### Read my remote
+
+**Read my remote** in the aircon menu shows what the aircon's own remote sends. Aim that remote at the POOM and press a button. POOM shows the bytes of each block (least significant bit first), names Mitsubishi Heavy remotes it recognises, and adds the read with its raw timings to `/ir/aircon_reads.txt`. **A** reads again, **Up/Down** scrolls and **B** goes back. Use it to compare a remote with what POOM sends when a brand only half works.
 
 ## Find a better profile on the POOM
 
