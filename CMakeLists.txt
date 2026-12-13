@@ -160,6 +160,7 @@ set(POOM_MODULE_DIRS
     ${CMAKE_SOURCE_DIR}/modules/poom_ble_scan
     ${CMAKE_SOURCE_DIR}/modules/poom_findmy_beep
     ${CMAKE_SOURCE_DIR}/modules/poom_boot_policy
+    ${CMAKE_SOURCE_DIR}/modules/poom_lp_exit_watcher
     ${CMAKE_SOURCE_DIR}/modules/poom_ble_gatt_client
     ${CMAKE_SOURCE_DIR}/modules/poom_ble_gatt_dynamic
     ${CMAKE_SOURCE_DIR}/modules/poom_ble_gatt_server
