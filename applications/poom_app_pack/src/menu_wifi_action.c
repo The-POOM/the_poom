@@ -30,6 +30,12 @@
 #define ACTION_AP_LABEL_CHARS 13U
 #define ACTION_AP_SCROLL_MS 250U
 #define ACTION_AP_SCROLL_GAP 3U
+#define ACTION_HEADER_H 11
+#define ACTION_BOX_Y 12
+#define ACTION_BOX_H 41
+#define ACTION_ROW_Y0 14
+#define ACTION_ROW_STEP 10
+#define ACTION_ROW_H 9
 
 enum { ACTION_A = 0, ACTION_B = 1, ACTION_LEFT = 2, ACTION_RIGHT = 3,
        ACTION_UP = 4, ACTION_DOWN = 5 };
@@ -159,6 +165,24 @@ static void print_(int y, const char *text)
     poom_arduboy_set_cursor(1, y);
     (void)poom_arduboy_print(line);
 }
+static void option_(int y, const char *text, bool selected)
+{
+    poom_arduboy_set_cursor(4, y);
+    (void)poom_arduboy_print(text);
+    if(selected)
+        poom_arduboy_fill_rect(1, y - 1, ARDUBOY_WIDTH - 2, ACTION_ROW_H, INVERT);
+}
+static void footer_(const char *left, const char *middle)
+{
+    poom_arduboy_set_cursor(0, 56);
+    (void)poom_arduboy_print(left);
+    if(middle != NULL) {
+        poom_arduboy_set_cursor(50, 56);
+        (void)poom_arduboy_print(middle);
+    }
+    poom_arduboy_set_cursor(88, 56);
+    (void)poom_arduboy_print(F("B:BACK"));
+}
 static void ap_name_(char *out, size_t len, const wifi_ap_record_t *ap)
 {
     (void)snprintf(out, len, "%.*s", 32, ap->ssid[0] ? (const char *)ap->ssid : "<hidden>");
@@ -191,7 +215,7 @@ static void draw_(action_session_t *s)
     poom_arduboy_clear();
     poom_arduboy_set_text_size(1);
     print_(1, s_titles[s->action]);
-    poom_arduboy_fill_rect(0, 0, ARDUBOY_WIDTH, 10, INVERT);
+    poom_arduboy_fill_rect(0, 0, ARDUBOY_WIDTH, ACTION_HEADER_H, INVERT);
     switch(s->view) {
     case VIEW_SCAN:
         print_(26, s->cancel_scan ? "Finishing scan..." : "Scanning...");
@@ -226,18 +250,11 @@ static void draw_(action_session_t *s)
         (void)poom_arduboy_print(F("B:BACK"));
         break;
     case VIEW_SCOPE:
-        poom_arduboy_draw_rect(0, 12, ARDUBOY_WIDTH, 41, WHITE);
-        poom_arduboy_set_cursor(4, 17);
-        (void)poom_arduboy_print(F("ALL CLIENTS"));
-        if(s->client_scope == CLIENT_SCOPE_ALL)
-            poom_arduboy_fill_rect(1, 15, ARDUBOY_WIDTH - 2, 9, INVERT);
-        poom_arduboy_set_cursor(4, 30);
-        (void)poom_arduboy_print(F("CHOOSE CLIENTS"));
-        if(s->client_scope == CLIENT_SCOPE_CHOOSE)
-            poom_arduboy_fill_rect(1, 28, ARDUBOY_WIDTH - 2, 9, INVERT);
-        print_(56, "A:SELECT");
-        poom_arduboy_set_cursor(82, 56);
-        (void)poom_arduboy_print(F("B:BACK"));
+        poom_arduboy_draw_rect(0, ACTION_BOX_Y, ARDUBOY_WIDTH, ACTION_BOX_H, WHITE);
+        option_(ACTION_ROW_Y0, "ALL CLIENTS", s->client_scope == CLIENT_SCOPE_ALL);
+        option_(ACTION_ROW_Y0 + ACTION_ROW_STEP, "CHOOSE CLIENTS",
+                s->client_scope == CLIENT_SCOPE_CHOOSE);
+        footer_("A:SEL", NULL);
         break;
     case VIEW_CLIENTS:
         if(!s->client_count) {
@@ -283,8 +300,7 @@ static void draw_(action_session_t *s)
         (void)snprintf(line, sizeof(line), "CH%u AP %02X:%02X:%02X", s->config.ap.primary,
                        s->config.ap.bssid[3], s->config.ap.bssid[4], s->config.ap.bssid[5]);
         print_(23, line);
-        (void)snprintf(line, sizeof(line), "%lus%s  UP/DOWN: time", (unsigned long)(s->config.duration_ms / 1000U),
-                       s->config.duration_ms < 60000U ? " " : "");
+        (void)snprintf(line, sizeof(line), "TIME:%lus", (unsigned long)(s->config.duration_ms / 1000U));
         print_(33, line);
         if(s->action == POOM_WIFI_ACTION_CHANNEL_SWITCH) {
             (void)snprintf(line, sizeof(line), "To CH%u  LEFT/RIGHT", s->config.csa_channel);
@@ -295,7 +311,7 @@ static void draw_(action_session_t *s)
             (void)snprintf(line, sizeof(line), "Ready on this network");
         }
         print_(43, line);
-        print_(56, "A:START        B:BACK");
+        footer_("U/D:TIME", "A:RUN");
         break;
     case VIEW_RUNNING:
     case VIEW_RESULT:
