@@ -20,4 +20,5 @@ idf_component_register(
         poom_led_rainbow
         poom_sbus
         sd_card
+        poom_i2c_as5600
 )
