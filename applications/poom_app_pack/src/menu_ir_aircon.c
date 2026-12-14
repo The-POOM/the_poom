@@ -533,7 +533,7 @@ void menu_ir_aircon_open(const char* path, const char* title)
 static int verify(ac_session_t* session, unsigned protocol)
 {
     static const char* const answers[] = {"YES", "REPEAT", "NO"};
-    const ir_aircon_state_t state = ir_aircon_safe_state();
+    const ir_aircon_state_t state = ir_aircon_protocol_start_state(protocol);
     char title[AC_NAME_SIZE];
     snprintf(title, sizeof(title), "TEST %s", ir_aircon_protocol_name(protocol));
     while(true)
@@ -585,11 +585,11 @@ static uint8_t wait_press(TickType_t timeout)
 static int sweep(ac_session_t* session, uint32_t gap_ms)
 {
     const unsigned count = ir_aircon_protocol_count();
-    const ir_aircon_state_t state = ir_aircon_safe_state();
     xQueueReset(s_keys);
     for(unsigned index = 0; index < count; ++index)
     {
         draw_sweep(index, count, "Beep or turn on? A");
+        const ir_aircon_state_t state = ir_aircon_protocol_start_state(index);
         if(send_state(session, index, &state) != ESP_OK) return AC_TX_ERROR;
         const uint8_t key = wait_press(pdMS_TO_TICKS(gap_ms));
         if(key == BUTTON_B) return AC_STOPPED;
