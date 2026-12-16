@@ -39,6 +39,7 @@
 #include "poom_ui_keyboard.h"
 #include "poom_wifi_ctrl.h"
 #include "poom_wifi_profile_store.h"
+#include "poom_wifi_save_where.h"
 #include "sd_card.h"
 
 #ifndef POOM_MENU_RESUME_TOPIC
@@ -67,7 +68,7 @@ typedef enum
     HV2_SCANNING,     /* live Wi-Fi scan in progress */
     HV2_SCAN_LIST,    /* scan results picker */
     HV2_PASSWORD,     /* on-device keyboard for the network password */
-    HV2_SAVE,         /* offer to save the scanned network */
+    HV2_SAVE,         /* save the scanned network? internal / SD / skip */
     HV2_CONNECTING,
     HV2_SERVING,
     HV2_INFO,
@@ -116,6 +117,8 @@ static uint16_t s_scan_window = 0U;
 static poom_ui_keyboard_t s_kb;
 static char s_pending_ssid[POOM_WIFI_PROFILE_SSID_CAP];
 static char s_pending_pass[POOM_WIFI_PROFILE_PASS_CAP];
+static poom_wifi_save_where_t s_save_where; /* shared save-location dialog */
+static bool s_sd_save_failed = false; /* shown while joining: kept internal */
 
 static char s_info[40] = {0};
 static uint32_t s_info_until_ms = 0U;
@@ -352,6 +355,17 @@ static void hv2_scan_run_(void)
     s_screen = HV2_SCAN_LIST;
 }
 
+/* Offer to save the scanned network: the shared dialog asks internal memory
+ * or SD card; B skips saving and just connects. */
+static void hv2_begin_save_(void)
+{
+    poom_wifi_save_where_begin(
+        &s_save_where,
+        poom_wifi_profile_store_location_of(s_session->profiles, s_profile_count, s_pending_ssid),
+        "B:SKIP");
+    s_screen = HV2_SAVE;
+}
+
 /* A scanned network was chosen: ask for a password (secured) or go straight to
  * the save prompt (open). */
 static void hv2_pick_scanned_(void)
@@ -365,24 +379,31 @@ static void hv2_pick_scanned_(void)
     }
     else
     {
-        s_screen = HV2_SAVE;
+        hv2_begin_save_();
     }
 }
 
 /* Leaving the save prompt: optionally persist the network, then connect. */
-static void hv2_finish_scanned_(bool save)
+static void hv2_finish_scanned_(bool save, uint8_t location)
 {
     if (save)
     {
         esp_err_t result = poom_wifi_profile_store_add_or_update(
             s_session->profiles, &s_profile_count, POOM_WIFI_PROFILE_MAX,
-            s_pending_ssid, (s_pending_pass[0] != '\0') ? s_pending_pass : NULL);
-        if (result != ESP_OK)
+            s_pending_ssid, (s_pending_pass[0] != '\0') ? s_pending_pass : NULL,
+            location);
+        /* SD write failed: the store kept it in internal memory instead. */
+        s_sd_save_failed = (result == ESP_ERR_INVALID_STATE);
+        if ((result != ESP_OK) && !s_sd_save_failed)
         {
             poom_wifi_profile_store_load(s_session->profiles, POOM_WIFI_PROFILE_MAX, &s_profile_count);
             hv2_info_to_("Save failed", HV2_SAVE);
             return;
         }
+    }
+    else
+    {
+        s_sd_save_failed = false;
     }
     s_connect_return = HV2_SCAN_LIST;
     hv2_request_connect_(s_pending_ssid, s_pending_pass);
@@ -455,7 +476,7 @@ static void hv2_draw_connecting_(void)
     (void)snprintf(l, sizeof(l), "%.20s", s_connect_ssid);
     (void)poom_arduboy_print(l);
     poom_arduboy_set_cursor(2, 44);
-    (void)poom_arduboy_print(F("Please wait..."));
+    (void)poom_arduboy_print(s_sd_save_failed ? F("SD failed: internal") : F("Please wait..."));
     poom_arduboy_set_cursor(2, 56);
     (void)poom_arduboy_print(F("B:CANCEL"));
     poom_arduboy_display();
@@ -567,20 +588,6 @@ static void hv2_draw_scan_list_(void)
     poom_arduboy_display();
 }
 
-static void hv2_draw_save_(void)
-{
-    char l[40];
-    hv2_draw_header_("SAVE NETWORK?");
-    poom_arduboy_set_cursor(2, 22);
-    (void)snprintf(l, sizeof(l), "%.20s", s_pending_ssid);
-    (void)poom_arduboy_print(l);
-    poom_arduboy_set_cursor(2, 36);
-    (void)poom_arduboy_print(F("Save to profiles?"));
-    poom_arduboy_set_cursor(2, 56);
-    (void)poom_arduboy_print(F("A:YES  B:NO"));
-    poom_arduboy_display();
-}
-
 static void hv2_draw_(void)
 {
     if (!s_active)
@@ -595,7 +602,7 @@ static void hv2_draw_(void)
     case HV2_SCANNING:    hv2_draw_scanning_();    break;
     case HV2_SCAN_LIST:   hv2_draw_scan_list_();   break;
     case HV2_PASSWORD:    poom_ui_keyboard_draw(&s_kb); break;
-    case HV2_SAVE:        hv2_draw_save_();        break;
+    case HV2_SAVE:        poom_wifi_save_where_draw(&s_save_where); break;
     case HV2_CONNECTING:  hv2_draw_connecting_();  break;
     case HV2_SERVING:     hv2_draw_serving_();     break;
     case HV2_INFO:
@@ -790,18 +797,24 @@ static void hv2_handle_button_(uint8_t button)
         else if (poom_ui_keyboard_handle_button(&s_kb, ev.button) ==
                  POOM_UI_KEYBOARD_ACTION_ACCEPT)
         {
-            s_screen = HV2_SAVE;
+            hv2_begin_save_();
         }
         break;
 
     case HV2_SAVE:
-        if (ev.button == BUTTON_A)
+        switch (poom_wifi_save_where_button(&s_save_where, ev.button))
         {
-            hv2_finish_scanned_(true); /* save + connect */
-        }
-        else if (ev.button == BUTTON_B)
-        {
-            hv2_finish_scanned_(false); /* connect without saving */
+        case POOM_WIFI_SAVE_WHERE_INTERNAL:
+            hv2_finish_scanned_(true, (uint8_t)POOM_WIFI_PROFILE_LOC_INTERNAL);
+            break;
+        case POOM_WIFI_SAVE_WHERE_SD:
+            hv2_finish_scanned_(true, (uint8_t)POOM_WIFI_PROFILE_LOC_SD);
+            break;
+        case POOM_WIFI_SAVE_WHERE_CANCEL:
+            hv2_finish_scanned_(false, (uint8_t)POOM_WIFI_PROFILE_LOC_INTERNAL); /* connect without saving */
+            break;
+        default:
+            break;
         }
         break;
 
@@ -835,6 +848,7 @@ static void hv2_handle_button_(uint8_t button)
         else if (ev.button == BUTTON_A)
         {
             s_connect_return = HV2_PICK;
+            s_sd_save_failed = false;
             hv2_request_connect_(s_session->profiles[s_profile_sel].ssid,
                                  s_session->profiles[s_profile_sel].pass);
         }

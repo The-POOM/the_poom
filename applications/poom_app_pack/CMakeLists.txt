@@ -19,6 +19,7 @@ list(APPEND POOM_APP_PACK_SRCS
     "${COMPONENT_DIR}/src/menu_device_inspector.c"
     "${COMPONENT_DIR}/src/menu_wifi_observer.c"
     "${COMPONENT_DIR}/src/menu_wardrive_node.c"
+    "${COMPONENT_DIR}/src/poom_wifi_save_where.c"
 )
 
 if(NOT CONFIG_ZB_ENABLED)
