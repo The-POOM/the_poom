@@ -135,11 +135,19 @@ static uint8_t s_button_data[8];
 static QueueHandle_t s_buttons;
 static atomic_bool s_profile_controls;
 static atomic_bool s_list_controls;
+/* True while the on-screen keyboard is open: tap B deletes, hold B is back, hold A is OK. */
+static atomic_bool s_keyboard_controls;
 static void button_callback(const poom_sbus_msg_t* msg, void* context)
 {
     if(!msg || msg->len < sizeof(button_event_msg_t)) return;
     button_event_msg_t event;
     memcpy(&event, msg->data, sizeof(event));
+    if(atomic_load(&s_keyboard_controls))
+    {
+        const uint8_t key = poom_ui_keyboard_map_event(event.button, event.event);
+        if(key != POOM_UI_KEYBOARD_KEY_NONE) (void)xQueueSend(context, &key, 0);
+        return;
+    }
     if(atomic_load(&s_list_controls))
     {
         if(event.event != PRESS_DOWN && event.event != BUTTON_SINGLE_CLICK) return;
@@ -181,6 +189,28 @@ static uint8_t button(TickType_t timeout)
 {
     uint8_t value;
     return xQueueReceive(s_buttons, &value, timeout) == pdPASS ? value : NO_BUTTON;
+}
+
+/** Run the on-screen keyboard until the text is accepted (true) or B backs out (false). */
+static bool keyboard_entry(poom_ui_keyboard_t* keyboard, bool (*accept)(const char*), const char* text)
+{
+    bool accepted = false;
+    xQueueReset(s_buttons);
+    atomic_store(&s_keyboard_controls, true);
+    while(true)
+    {
+        poom_ui_keyboard_draw(keyboard);
+        const uint8_t key = button(portMAX_DELAY);
+        if(key == BUTTON_B) break;
+        if(poom_ui_keyboard_handle_button(keyboard, key) == POOM_UI_KEYBOARD_ACTION_ACCEPT && accept(text))
+        {
+            accepted = true;
+            break;
+        }
+    }
+    atomic_store(&s_keyboard_controls, false);
+    xQueueReset(s_buttons);
+    return accepted;
 }
 
 static uint8_t profile_button(void)
@@ -561,6 +591,8 @@ static bool save_profile(identify_t* app, FILE* source, const char* name)
     return false;
 }
 
+static bool name_entered(const char* name) { return name[0] != '\0'; }
+
 static void prompt_save(identify_t* app, FILE* source)
 {
     poom_ui_keyboard_t keyboard;
@@ -568,10 +600,7 @@ static void prompt_save(identify_t* app, FILE* source)
     poom_ui_keyboard_init(&keyboard, name, sizeof(name), "REMOTE NAME");
     while(true)
     {
-        poom_ui_keyboard_draw(&keyboard);
-        const uint8_t key = button(portMAX_DELAY);
-        if(key == BUTTON_B) return;
-        if(poom_ui_keyboard_handle_button(&keyboard, key) == POOM_UI_KEYBOARD_ACTION_ACCEPT && *name)
+        if(!keyboard_entry(&keyboard, name_entered, name)) return;
         {
             const bool saved = save_profile(app, source, name);
             if(saved)
@@ -612,6 +641,13 @@ static bool same_action(const char* a, const char* b)
     return left[0] && strcmp(left, right) == 0;
 }
 
+static bool action_entered(const char* action)
+{
+    char normalized[IR_FILE_NAME_SIZE];
+    action_key(normalized, action);
+    return normalized[0] != '\0';
+}
+
 static bool pick_actual_action(char* action)
 {
     const char* const options[] = {
@@ -631,18 +667,7 @@ static bool pick_actual_action(char* action)
         }
         poom_ui_keyboard_t keyboard;
         poom_ui_keyboard_init(&keyboard, action, IR_FILE_NAME_SIZE, "TV ACTION");
-        while(true)
-        {
-            poom_ui_keyboard_draw(&keyboard);
-            const uint8_t key = button(portMAX_DELAY);
-            if(key == BUTTON_B) return false;
-            if(poom_ui_keyboard_handle_button(&keyboard, key) == POOM_UI_KEYBOARD_ACTION_ACCEPT)
-            {
-                char normalized[IR_FILE_NAME_SIZE];
-                action_key(normalized, action);
-                if(normalized[0]) return true;
-            }
-        }
+        return keyboard_entry(&keyboard, action_entered, action);
     }
 }
 

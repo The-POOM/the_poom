@@ -29,6 +29,17 @@ typedef enum
 } poom_ui_keyboard_action_t;
 
 /**
+ * @brief Extra key codes for poom_ui_keyboard_handle_button().
+ *
+ * poom_ui_keyboard_map_event() turns a tap of B into DELETE and a hold of A
+ * into OK, so they never collide with the BTN_* codes (0..5).
+ */
+#define POOM_UI_KEYBOARD_KEY_DELETE (0x10U)
+#define POOM_UI_KEYBOARD_KEY_OK     (0x11U)
+/** @brief Returned by poom_ui_keyboard_map_event() for events to ignore. */
+#define POOM_UI_KEYBOARD_KEY_NONE   (0xFFU)
+
+/**
  * @brief Keyboard UI state container.
  *
  * The caller owns the backing text buffer (`text`, `text_cap`) and decides what a
@@ -91,12 +102,31 @@ void poom_ui_keyboard_clear_text(poom_ui_keyboard_t *kb);
  *
  * Expected mapping is compatible with POOM menus:
  * `BTN_LEFT/RIGHT/UP/DOWN` navigates and `BTN_A` selects.
+ * `POOM_UI_KEYBOARD_KEY_DELETE` deletes and `POOM_UI_KEYBOARD_KEY_OK` accepts.
  *
  * @param[in,out] kb Keyboard state object.
  * @param[in] button Logical button ID (BTN_*).
  * @return poom_ui_keyboard_action_t Requested action.
  */
 poom_ui_keyboard_action_t poom_ui_keyboard_handle_button(poom_ui_keyboard_t *kb, uint8_t button);
+
+/**
+ * @brief Map a raw button event to a key for poom_ui_keyboard_handle_button().
+ *
+ * Shortcuts while the keyboard is open:
+ * - tap B: delete the character before the cursor (POOM_UI_KEYBOARD_KEY_DELETE)
+ * - hold B (long-press start): BTN_B, which callers already treat as back
+ * - hold A (long-press start): OK (POOM_UI_KEYBOARD_KEY_OK)
+ * - tap of any other button: that button
+ *
+ * A held button sends no tap when released, so holding A does not also type.
+ *
+ * @param[in] button Logical button ID (BTN_*).
+ * @param[in] event Button event from the input driver (BUTTON_SINGLE_CLICK, ...).
+ * @return uint8_t Key for poom_ui_keyboard_handle_button(), BTN_B for back, or
+ *         POOM_UI_KEYBOARD_KEY_NONE when the event should be ignored.
+ */
+uint8_t poom_ui_keyboard_map_event(uint8_t button, uint8_t event);
 
 /**
  * @brief Draw the keyboard modal to the OLED.

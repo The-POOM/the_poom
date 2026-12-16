@@ -4147,6 +4147,18 @@ static void sa_button_cb_(const poom_sbus_msg_t *msg, void *user)
     if (s_relinking || s_ses == NULL) { return; } /* session being rebuilt */
     memcpy(&ev, msg->data, sizeof(ev));
 
+    /* Keyboard shortcuts: tap B deletes, hold B goes back one screen (not to
+     * the main menu), hold A is OK. */
+    if (!s_audit_running &&
+        (s_screen == SA_SCR_PASSWORD || s_screen == SA_SCR_SPECIFIC_IP ||
+         s_screen == SA_SCR_PORT_CUSTOM))
+    {
+        const uint8_t kb_key = poom_ui_keyboard_map_event(ev.button, ev.event);
+        if (kb_key == POOM_UI_KEYBOARD_KEY_NONE) { return; }
+        ev.button = kb_key;
+        ev.event = BUTTON_SINGLE_CLICK;
+    }
+
     /* Hold B (long press) -> return to POOM main menu, from any screen. Handled
      * only on the long-press event so it never doubles as a short-press back. */
     if (ev.button == BUTTON_B && sa_is_long_press_(ev.event))
