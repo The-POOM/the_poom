@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "sdkconfig.h"
 
@@ -104,6 +105,17 @@
 
 #ifndef BUTTON_SINGLE_CLICK
 #define BUTTON_SINGLE_CLICK 4
+#endif
+
+#ifndef BUTTON_DOUBLE_CLICK
+#define BUTTON_DOUBLE_CLICK 5
+#endif
+
+/* Two LEFT clicks this close together open the full list with hidden apps. The button
+ * driver only reports its own double click when the gap is under 60 ms, so the menu
+ * times ordinary clicks itself. */
+#ifndef POOM_MENU_DOUBLE_TAP_MS
+#define POOM_MENU_DOUBLE_TAP_MS 400
 #endif
 
 #ifndef POOM_MENU_ANIM_SHIFT
@@ -1355,6 +1367,20 @@ static bool s_reordering = false;
 static uint8_t s_original[MENU_MAX_ITEMS];
 static const char *s_order_keys[MENU_ORDER_MODES] = {"beast", "zen", "gamer", "maker", "settings"};
 
+/*
+ * Hidden apps, one bit per item index. Only the four app menus can hide items; SETTINGS
+ * is left out so MOVE MENU, RESET ORDER and the rest can never disappear. Double-tap LEFT
+ * in a list opens the full list, where LEFT hides or shows the selected app and A or B
+ * closes it. Stored next to the order: NVS key "hide_<menu>" plus the SD backup.
+ */
+#define MENU_HIDE_MODES 4
+_Static_assert(MENU_MAX_ITEMS <= 64, "hidden flags use a 64-bit mask");
+static uint64_t s_hidden[MENU_HIDE_MODES];
+static const char *s_hidden_keys[MENU_HIDE_MODES] = {"hide_beast", "hide_zen", "hide_gamer", "hide_maker"};
+static volatile bool s_show_hidden = false;
+static bool s_hidden_dirty = false;
+static int64_t s_left_tap_us = 0;
+
 static void menu_order_defaults_(uint8_t mode)
 {
     const uint8_t n = s_submenus[mode].count < MENU_MAX_ITEMS ? s_submenus[mode].count : MENU_MAX_ITEMS;
@@ -1372,6 +1398,175 @@ static bool menu_order_valid_(uint8_t mode)
     }
     return true;
 }
+/*
+ * SD card backup of the menu order. NVS stays the primary copy so the menu never waits
+ * for the card; the text file brings the order back after an NVS erase or a full flash,
+ * and matches items by label so a firmware that adds or removes apps keeps the order of
+ * the items that remain.
+ */
+#define MENU_ORDER_SD_DIR  "/sdcard/poom"
+#define MENU_ORDER_SD_FILE MENU_ORDER_SD_DIR "/menu_order.txt"
+#define MENU_ORDER_SD_TMP  MENU_ORDER_SD_DIR "/menu_order.tmp"
+#define MENU_ORDER_LABEL_MAX 32
+
+/* Mounts the SD card for a short settings access; unmount only if mounted here. */
+static bool menu_order_sd_begin_(bool *mounted_here)
+{
+    *mounted_here = false;
+    if (sd_card_is_mounted()) return true;
+    if (sd_card_mount_lean() != ESP_OK) return false;
+    *mounted_here = true;
+    return true;
+}
+static void menu_order_sd_end_(bool mounted_here)
+{
+    if (mounted_here) (void)sd_card_unmount();
+}
+/* Label used in the file, without a trailing state word such as "BTN SOUND ON". */
+static void menu_order_label_key_(const char *label, char *out)
+{
+    size_t len;
+    (void)snprintf(out, MENU_ORDER_LABEL_MAX, "%s", label ? label : "");
+    len = strlen(out);
+    if (len > 3 && strcmp(&out[len - 3], " ON") == 0) out[len - 3] = '\0';
+    else if (len > 4 && strcmp(&out[len - 4], " OFF") == 0) out[len - 4] = '\0';
+}
+/* Writes every menu's current order to the SD card. Failures only cost the backup. */
+static void menu_order_backup_to_sd_(void)
+{
+    bool mounted_here;
+    bool ok = true;
+    struct stat st;
+    char key[MENU_ORDER_LABEL_MAX];
+
+    if (!menu_order_sd_begin_(&mounted_here)) {
+        ESP_LOGW("poom_menu", "Menu order SD backup skipped: no SD card");
+        return;
+    }
+    if (stat(MENU_ORDER_SD_DIR, &st) != 0) (void)mkdir(MENU_ORDER_SD_DIR, 0775);
+    FILE *f = fopen(MENU_ORDER_SD_TMP, "w");
+    if (f == NULL) {
+        ok = false;
+    } else {
+        ok = fputs("# POOM menu order backup, restored when the order in NVS is lost.\n", f) >= 0;
+        for (uint8_t mode = 0; ok && mode < MENU_ORDER_MODES; ++mode) {
+            if (s_submenus[mode].count > MENU_MAX_ITEMS || !menu_order_valid_(mode)) continue;
+            ok = fprintf(f, "[%s]\n", s_order_keys[mode]) >= 0;
+            for (uint8_t pos = 0; ok && pos < s_submenus[mode].count; ++pos) {
+                menu_order_label_key_(s_submenus[mode].items[s_order[mode][pos]].label, key);
+                ok = fprintf(f, "%s\n", key) >= 0;
+            }
+        }
+        /* Hidden apps get their own sections, which firmware without this feature skips. */
+        for (uint8_t mode = 0; ok && mode < MENU_HIDE_MODES; ++mode) {
+            if (s_hidden[mode] == 0 || s_submenus[mode].count > MENU_MAX_ITEMS) continue;
+            ok = fprintf(f, "[%s]\n", s_hidden_keys[mode]) >= 0;
+            for (uint8_t i = 0; ok && i < s_submenus[mode].count; ++i) {
+                if (!(s_hidden[mode] & (1ULL << i))) continue;
+                menu_order_label_key_(s_submenus[mode].items[i].label, key);
+                ok = fprintf(f, "%s\n", key) >= 0;
+            }
+        }
+        if (fclose(f) != 0) ok = false;
+        if (ok) {
+            /* FAT cannot rename over an existing file. */
+            (void)remove(MENU_ORDER_SD_FILE);
+            ok = rename(MENU_ORDER_SD_TMP, MENU_ORDER_SD_FILE) == 0;
+        } else {
+            (void)remove(MENU_ORDER_SD_TMP);
+        }
+    }
+    if (!ok) ESP_LOGW("poom_menu", "Menu order SD backup failed");
+    menu_order_sd_end_(mounted_here);
+}
+/*
+ * Restores the modes flagged in `wanted` from the SD backup. Items found in the file keep
+ * their saved position; items the file does not name are appended in default order.
+ * Returns a mask of the restored modes and sets *sd_ok when the card could be read.
+ */
+static uint8_t menu_order_restore_from_sd_(uint8_t wanted, uint8_t hide_wanted, bool *sd_ok)
+{
+    bool mounted_here;
+    uint64_t used[MENU_ORDER_MODES] = {0};
+    uint8_t pos[MENU_ORDER_MODES] = {0};
+    uint8_t found = 0;
+    int mode = -1;
+    int hmode = -1;
+    char line[MENU_ORDER_LABEL_MAX + 8];
+    char key[MENU_ORDER_LABEL_MAX];
+
+    *sd_ok = false;
+    if (!menu_order_sd_begin_(&mounted_here)) return 0;
+    *sd_ok = true;
+    /* A readable card without a hidden section means nothing was hidden. */
+    for (uint8_t m = 0; m < MENU_HIDE_MODES; ++m)
+        if (hide_wanted & (1U << m)) s_hidden[m] = 0;
+
+    FILE *f = fopen(MENU_ORDER_SD_FILE, "r");
+    if (f == NULL) f = fopen(MENU_ORDER_SD_TMP, "r");
+    if (f != NULL) {
+        while (fgets(line, sizeof(line), f) != NULL) {
+            size_t len = strlen(line);
+            while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r' || line[len - 1] == ' '))
+                line[--len] = '\0';
+            if (len == 0 || line[0] == '#') continue;
+            if (line[0] == '[' && line[len - 1] == ']') {
+                line[len - 1] = '\0';
+                mode = -1;
+                hmode = -1;
+                for (uint8_t m = 0; m < MENU_ORDER_MODES; ++m) {
+                    if ((wanted & (1U << m)) && s_submenus[m].count <= MENU_MAX_ITEMS &&
+                        strcmp(&line[1], s_order_keys[m]) == 0) {
+                        mode = m;
+                        found |= (uint8_t)(1U << m);
+                    }
+                }
+                for (uint8_t m = 0; m < MENU_HIDE_MODES; ++m) {
+                    if ((hide_wanted & (1U << m)) && s_submenus[m].count <= MENU_MAX_ITEMS &&
+                        strcmp(&line[1], s_hidden_keys[m]) == 0) {
+                        hmode = m;
+                    }
+                }
+                continue;
+            }
+            if (hmode >= 0) {
+                for (uint8_t i = 0; i < s_submenus[hmode].count; ++i) {
+                    menu_order_label_key_(s_submenus[hmode].items[i].label, key);
+                    if (strcmp(key, line) == 0) {
+                        s_hidden[hmode] |= 1ULL << i;
+                        break;
+                    }
+                }
+                continue;
+            }
+            if (mode < 0) continue;
+            for (uint8_t i = 0; i < s_submenus[mode].count; ++i) {
+                if (used[mode] & (1ULL << i)) continue;
+                menu_order_label_key_(s_submenus[mode].items[i].label, key);
+                if (strcmp(key, line) == 0) {
+                    s_order[mode][pos[mode]++] = i;
+                    used[mode] |= 1ULL << i;
+                    break;
+                }
+            }
+        }
+        (void)fclose(f);
+    }
+    menu_order_sd_end_(mounted_here);
+
+    for (uint8_t m = 0; m < MENU_ORDER_MODES; ++m) {
+        if (!(found & (1U << m))) continue;
+        for (uint8_t i = 0; i < s_submenus[m].count; ++i)
+            if (!(used[m] & (1ULL << i))) s_order[m][pos[m]++] = i;
+        if (!menu_order_valid_(m)) {
+            menu_order_defaults_(m);
+            found &= (uint8_t)~(1U << m);
+        }
+    }
+    return found;
+}
+static void menu_order_save_nvs_(uint8_t mode);
+static void menu_hidden_save_nvs_(uint8_t mode);
 static void menu_order_load_(void)
 {
     const esp_err_t init_err = nvs_flash_init();
@@ -1381,6 +1576,8 @@ static void menu_order_load_(void)
         return;
     }
     nvs_handle_t h;
+    uint8_t missing = 0;
+    uint8_t hide_missing = 0;
     esp_err_t open_err = nvs_open("menu_order", NVS_READONLY, &h);
     bool ok = open_err == ESP_OK;
     if (!ok && open_err != ESP_ERR_NVS_NOT_FOUND)
@@ -1390,13 +1587,45 @@ static void menu_order_load_(void)
         if (ok && s_submenus[mode].count <= MENU_MAX_ITEMS) {
             size_t n = s_submenus[mode].count;
             if (nvs_get_blob(h, s_order_keys[mode], s_order[mode], &n) != ESP_OK ||
-                n != s_submenus[mode].count || !menu_order_valid_(mode))
+                n != s_submenus[mode].count || !menu_order_valid_(mode)) {
                 menu_order_defaults_(mode);
+                missing |= (uint8_t)(1U << mode);
+            }
+        } else {
+            missing |= (uint8_t)(1U << mode);
+        }
+        if (mode < MENU_HIDE_MODES) {
+            /* One byte per item; a length that no longer matches the app list means a
+             * firmware with other apps, so the SD backup (matched by label) decides. */
+            uint8_t flags[MENU_MAX_ITEMS];
+            size_t hn = s_submenus[mode].count;
+            s_hidden[mode] = 0;
+            if (ok && s_submenus[mode].count <= MENU_MAX_ITEMS &&
+                nvs_get_blob(h, s_hidden_keys[mode], flags, &hn) == ESP_OK &&
+                hn == s_submenus[mode].count) {
+                for (uint8_t i = 0; i < hn; ++i)
+                    if (flags[i] != 0) s_hidden[mode] |= 1ULL << i;
+            } else {
+                hide_missing |= (uint8_t)(1U << mode);
+            }
         }
     }
     if (ok) nvs_close(h);
+
+    if (missing != 0 || hide_missing != 0) {
+        bool sd_ok = false;
+        const uint8_t restored = menu_order_restore_from_sd_(missing, hide_missing, &sd_ok);
+        /* Once the card has been read, store the result in NVS so later boots skip the SD. */
+        if (sd_ok) {
+            for (uint8_t mode = 0; mode < MENU_ORDER_MODES; ++mode)
+                if (missing & (1U << mode)) menu_order_save_nvs_(mode);
+            for (uint8_t mode = 0; mode < MENU_HIDE_MODES; ++mode)
+                if (hide_missing & (1U << mode)) menu_hidden_save_nvs_(mode);
+        }
+        if (restored != 0) ESP_LOGI("poom_menu", "Menu order restored from SD backup");
+    }
 }
-static void menu_order_save_(uint8_t mode)
+static void menu_order_save_nvs_(uint8_t mode)
 {
     nvs_handle_t h;
     if (mode >= MENU_ORDER_MODES || !menu_order_valid_(mode)) return;
@@ -1408,6 +1637,27 @@ static void menu_order_save_(uint8_t mode)
     }
     if (err != ESP_OK)
         ESP_LOGE("poom_menu", "Menu order save failed (%s): %s", s_order_keys[mode], esp_err_to_name(err));
+}
+static void menu_hidden_save_nvs_(uint8_t mode)
+{
+    nvs_handle_t h;
+    uint8_t flags[MENU_MAX_ITEMS];
+    const uint8_t n = mode < MENU_HIDE_MODES ? s_submenus[mode].count : 0;
+    if (n == 0 || n > MENU_MAX_ITEMS) return;
+    for (uint8_t i = 0; i < n; ++i) flags[i] = (s_hidden[mode] & (1ULL << i)) ? 1U : 0U;
+    esp_err_t err = nvs_open("menu_order", NVS_READWRITE, &h);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(h, s_hidden_keys[mode], flags, n);
+        if (err == ESP_OK) err = nvs_commit(h);
+        nvs_close(h);
+    }
+    if (err != ESP_OK)
+        ESP_LOGE("poom_menu", "Hidden apps save failed (%s): %s", s_hidden_keys[mode], esp_err_to_name(err));
+}
+static void menu_order_save_(uint8_t mode)
+{
+    menu_order_save_nvs_(mode);
+    menu_order_backup_to_sd_();
 }
 static void action_open_reorder_picker_(void)
 {
@@ -1428,8 +1678,9 @@ static void menu_order_reset_all_(void)
     for (uint8_t mode = 0; mode < MENU_ORDER_MODES; ++mode)
     {
         menu_order_defaults_(mode);
-        menu_order_save_(mode);
+        menu_order_save_nvs_(mode);
     }
+    menu_order_backup_to_sd_();
 }
 
 static uint8_t menu_order_index_(uint8_t mode, uint8_t position)
@@ -1441,6 +1692,92 @@ static void menu_order_swap_(uint8_t mode, uint8_t from, uint8_t to)
     uint8_t v = s_order[mode][from];
     s_order[mode][from] = s_order[mode][to];
     s_order[mode][to] = v;
+}
+
+/*
+ * List rows. While the full list is open every item has a row; otherwise hidden items are
+ * skipped. s_sub_selected and s_sub_scroll count rows, s_order counts positions.
+ */
+static bool menu_item_hidden_(uint8_t mode, uint8_t item)
+{
+    return mode < MENU_HIDE_MODES && item < 64U && (s_hidden[mode] & (1ULL << item)) != 0;
+}
+static bool menu_pos_shown_(uint8_t mode, uint8_t pos)
+{
+    return s_show_hidden || !menu_item_hidden_(mode, menu_order_index_(mode, pos));
+}
+static uint8_t menu_row_count_(uint8_t mode)
+{
+    const uint8_t total = s_submenus[mode % MENU_ORDER_MODES].count;
+    uint8_t rows = 0;
+    for (uint8_t pos = 0; pos < total; ++pos)
+        if (menu_pos_shown_(mode, pos)) rows++;
+    return rows;
+}
+/* Position of a row in s_order, or the item count when there is no such row. */
+static uint8_t menu_row_pos_(uint8_t mode, uint8_t row)
+{
+    const uint8_t total = s_submenus[mode % MENU_ORDER_MODES].count;
+    for (uint8_t pos = 0; pos < total; ++pos) {
+        if (!menu_pos_shown_(mode, pos)) continue;
+        if (row == 0) return pos;
+        row--;
+    }
+    return total;
+}
+static uint8_t menu_pos_row_(uint8_t mode, uint8_t pos)
+{
+    uint8_t row = 0;
+    for (uint8_t p = 0; p < pos; ++p)
+        if (menu_pos_shown_(mode, p)) row++;
+    return row;
+}
+
+/* Opens the full list with the same app still selected. */
+static void menu_hide_open_(void)
+{
+    const uint8_t mode = s_sub_mode;
+    const uint8_t pos = menu_row_count_(mode) ? menu_row_pos_(mode, s_sub_selected) : 0U;
+    s_left_tap_us = 0;
+    s_hidden_dirty = false;
+    s_flash_timer = 0;
+    s_sub_selected = pos < s_submenus[mode].count ? pos : 0U;
+    s_show_hidden = true;
+}
+static void menu_hide_toggle_(void)
+{
+    const uint8_t mode = s_sub_mode;
+    if (mode >= MENU_HIDE_MODES || s_sub_selected >= s_submenus[mode].count) return;
+    const uint8_t item = menu_order_index_(mode, s_sub_selected);
+    if (item >= 64U) return;
+    s_hidden[mode] ^= 1ULL << item;
+    s_hidden_dirty = true;
+}
+/* Closes the full list, saves any change and selects the nearest app still shown. */
+static void menu_hide_close_(void)
+{
+    const uint8_t mode = s_sub_mode;
+    const uint8_t total = s_submenus[mode].count;
+    uint8_t pos = s_sub_selected;
+    uint8_t row = 0;
+
+    s_show_hidden = false;
+    s_left_tap_us = 0;
+    if (s_hidden_dirty) {
+        s_hidden_dirty = false;
+        menu_hidden_save_nvs_(mode);
+        menu_order_backup_to_sd_();
+    }
+    if (pos >= total) pos = 0;
+    while (pos < total && !menu_pos_shown_(mode, pos)) pos++;
+    if (pos >= total) {
+        pos = s_sub_selected < total ? s_sub_selected : total;
+        while (pos > 0 && !menu_pos_shown_(mode, (uint8_t)(pos - 1U))) pos--;
+        pos = pos > 0 ? (uint8_t)(pos - 1U) : 0U;
+    }
+    if (total > 0 && menu_pos_shown_(mode, pos)) row = menu_pos_row_(mode, pos);
+    s_sub_scroll = 0;
+    s_sub_selected = row;
 }
 
 /**
@@ -1580,7 +1917,8 @@ static void render_submenu_(void)
     const bool flash_sel = (s_flash_timer > 0u) && ((anim_tick & 1u) != 0u);
 
     const poom_menu_submenu_t *sub = submenu_for_mode_(s_sub_mode);
-    const uint8_t total = sub->count;
+    const bool show_hidden = s_show_hidden;
+    const uint8_t total = menu_row_count_(s_sub_mode);
 
     uint8_t selected = s_sub_selected;
     uint8_t scroll = s_sub_scroll;
@@ -1618,7 +1956,16 @@ static void render_submenu_(void)
     s_sub_scroll = scroll;
 
     poom_arduboy_clear();
-    draw_header_(sub->header);
+    if (show_hidden)
+    {
+        char header[24];
+        (void)snprintf(header, sizeof(header), "HIDE: %s", sub->header);
+        draw_header_(header);
+    }
+    else
+    {
+        draw_header_(sub->header);
+    }
 
     for (uint8_t row = 0; row < POOM_MENU_SUB_VISIBLE_ROWS; ++row)
     {
@@ -1640,11 +1987,46 @@ static void render_submenu_(void)
         const uint8_t fg = (sel && !pulse_off) ? BLACK : WHITE;
         const uint8_t bg = (sel && !pulse_off) ? WHITE : BLACK;
 
+        const uint8_t item = menu_order_index_(s_sub_mode, menu_row_pos_(s_sub_mode, idx));
+        if (item >= sub->count)
+        {
+            break;
+        }
         if (sel && s_reordering) draw_text_(2, y, ">", fg, bg);
-        draw_text_((sel && s_reordering) ? 10 : 2, y, sub->items[menu_order_index_(s_sub_mode, idx)].label, fg, bg);
+        if (menu_item_hidden_(s_sub_mode, item))
+        {
+            char hidden_label[MENU_ORDER_LABEL_MAX + 3];
+            (void)snprintf(hidden_label, sizeof(hidden_label), "[%s]", sub->items[item].label);
+            draw_text_(2, y, hidden_label, fg, bg);
+        }
+        else
+        {
+            draw_text_((sel && s_reordering) ? 10 : 2, y, sub->items[item].label, fg, bg);
+        }
     }
 
-    draw_footer_(s_reordering ? "A SAVE" : "A SEL", s_reordering ? "B CANCEL" : (s_sub_mode < MENU_ORDER_MODES ? "R MOVE" : "B BACK"));
+    if (total == 0u)
+    {
+        draw_text_(2, 24, "ALL APPS HIDDEN", WHITE, BLACK);
+        draw_text_(2, 36, "TAP L TWICE: SHOW", WHITE, BLACK);
+    }
+
+    if (show_hidden)
+    {
+        const uint8_t sel_item = menu_order_index_(s_sub_mode, selected);
+        draw_footer_(menu_item_hidden_(s_sub_mode, sel_item) ? "L SHOW" : "L HIDE", "B DONE");
+    }
+    else
+    {
+        if (total == 0u && !s_reordering)
+        {
+            draw_footer_("", "B BACK");
+        }
+        else
+        {
+            draw_footer_(s_reordering ? "A SAVE" : "A SEL", s_reordering ? "B CANCEL" : (s_sub_mode < MENU_ORDER_MODES ? "R MOVE" : "B BACK"));
+        }
+    }
     poom_arduboy_display();
 }
 
@@ -1732,6 +2114,8 @@ static void render_reorder_picker_(void)
 static void enter_submenu_(void)
 {
     s_reordering = false;
+    s_show_hidden = false;
+    s_left_tap_us = 0;
     s_sub_mode = s_mode_index;
     s_sub_selected = 0;
     s_sub_scroll = 0;
@@ -1747,6 +2131,7 @@ static void enter_submenu_(void)
 static void back_to_main_(void)
 {
     s_reordering = false;
+    s_left_tap_us = 0;
     s_screen = POOM_MENU_SCREEN_MAIN;
     s_flash_timer = 0;
 }
@@ -1803,8 +2188,7 @@ static void main_move_(int delta)
  */
 static void submenu_move_(int delta)
 {
-    const poom_menu_submenu_t *sub = submenu_for_mode_(s_sub_mode);
-    const uint8_t total = sub->count;
+    const uint8_t total = menu_row_count_(s_sub_mode);
     if (total == 0u)
     {
         return;
@@ -1815,7 +2199,8 @@ static void submenu_move_(int delta)
         /* Do not wrap a picked item from the first row to the last. */
         if ((delta < 0 && previous == 0) || (delta > 0 && previous == total - 1u)) return;
         s_sub_selected = (uint8_t)((int)previous + delta);
-        menu_order_swap_(s_sub_mode, previous, s_sub_selected);
+        /* Swap the two shown rows; hidden apps between them keep their place. */
+        menu_order_swap_(s_sub_mode, menu_row_pos_(s_sub_mode, previous), menu_row_pos_(s_sub_mode, s_sub_selected));
     } else {
         s_sub_selected = wrap_index_(s_sub_selected, delta, total);
     }
@@ -1829,12 +2214,12 @@ static void submenu_move_(int delta)
 static void submenu_select_(void)
 {
     const poom_menu_submenu_t *sub = submenu_for_mode_(s_sub_mode);
-    if (sub->count == 0u)
+    if (menu_row_count_(s_sub_mode) == 0u)
     {
         return;
     }
 
-    const uint8_t idx = s_sub_selected;
+    const uint8_t idx = menu_row_pos_(s_sub_mode, s_sub_selected);
     if (idx >= sub->count)
     {
         return;
@@ -1870,7 +2255,10 @@ static void on_button_any_(const poom_sbus_msg_t *msg, void *user)
     button_event_msg_t ev;
     memcpy(&ev, msg->data, sizeof(ev));
 
-    if (ev.event != BUTTON_SINGLE_CLICK)
+    /* The driver's own double click (gap under 60 ms) also opens the full list. */
+    const bool left_double = (ev.button == BUTTON_LEFT) && (ev.event == BUTTON_DOUBLE_CLICK) &&
+                             (s_screen == POOM_MENU_SCREEN_SUBMENU);
+    if (ev.event != BUTTON_SINGLE_CLICK && !left_double)
     {
         return;
     }
@@ -1972,6 +2360,36 @@ static void on_button_any_(const poom_sbus_msg_t *msg, void *user)
         return;
     }
 
+    /* Full list open: LEFT hides or shows the selected app, A or B closes the list. */
+    if (s_show_hidden)
+    {
+        if (ev.button == BUTTON_LEFT && !left_double) menu_hide_toggle_();
+        else if (ev.button == BUTTON_UP) submenu_move_(-1);
+        else if (ev.button == BUTTON_DOWN) submenu_move_(+1);
+        else if (ev.button == BUTTON_A || ev.button == BUTTON_B) menu_hide_close_();
+        return;
+    }
+
+    if (ev.button == BUTTON_LEFT)
+    {
+        if (s_reordering || s_sub_mode >= MENU_HIDE_MODES)
+        {
+            return;
+        }
+        const int64_t now_us = esp_timer_get_time();
+        if (left_double ||
+            (s_left_tap_us != 0 && (now_us - s_left_tap_us) <= (int64_t)POOM_MENU_DOUBLE_TAP_MS * 1000))
+        {
+            menu_hide_open_();
+        }
+        else
+        {
+            s_left_tap_us = now_us;
+        }
+        return;
+    }
+    s_left_tap_us = 0;
+
     if (ev.button == BUTTON_B)
     {
         if (s_reordering) {
@@ -2001,7 +2419,7 @@ static void on_button_any_(const poom_sbus_msg_t *msg, void *user)
     {
         submenu_move_(+1);
     }
-    else if (ev.button == BUTTON_RIGHT && s_sub_mode < MENU_ORDER_MODES)
+    else if (ev.button == BUTTON_RIGHT && s_sub_mode < MENU_ORDER_MODES && menu_row_count_(s_sub_mode) > 0u)
     {
         if (!s_reordering) {
             memcpy(s_original, s_order[s_sub_mode], s_submenus[s_sub_mode].count);
