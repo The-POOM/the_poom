@@ -18,6 +18,7 @@
 #include "freertos/task.h"
 #include "input_events.h"
 #include "ir_file.h"
+#include "menu_ir_aircon.h"
 #include "menu_ir_list_view.h"
 #include "poom_sbus.h"
 #include "poom_ui_keyboard.h"
@@ -508,11 +509,38 @@ static unsigned load_commands(FILE* file, suite_scratch_t* scratch, bool full_ne
     return ferror(file) ? 0 : count;
 }
 
+/** True when a saved layout is an aircon remote from IR DISCOVERY. */
+static bool is_aircon_remote(const char* filename)
+{
+    char path[LAYOUT_PATH_SIZE];
+    snprintf(path, sizeof(path), LAYOUT_DIR "/%s", filename);
+    return menu_ir_aircon_is_remote(path);
+}
+
+/** Open a saved aircon remote, which reads the buttons itself. */
+static void open_aircon(const char* filename)
+{
+    char path[LAYOUT_PATH_SIZE];
+    snprintf(path, sizeof(path), LAYOUT_DIR "/%s", filename);
+    char title[22];
+    snprintf(title, sizeof(title), "%.*s", (int)strlen(filename) - 3, filename);
+    poom_sbus_unsubscribe_cb("input/button", button_callback, s_keys);
+    menu_ir_aircon_open(path, title);
+    xQueueReset(s_keys);
+    (void)poom_sbus_subscribe_cb("input/button", button_callback, s_keys);
+}
+
 static void configure_remote(suite_scratch_t* scratch, bool editing)
 {
     char filename[MAX_FILENAME + 1];
     FILE* source = editing ? pick_file(LAYOUT_DIR, "EDIT REMOTE", filename) :
                              pick_file(SOURCE_DIR, "IMPORT FLIPPER FILE", filename);
+    if(source && editing && is_aircon_remote(filename))
+    {
+        fclose(source);
+        notice("AIRCON REMOTE", "Nothing to map");
+        return;
+    }
     if(!source) return;
 
     const unsigned capacity = MAX_COMMANDS + (editing ? SUITE_SLOTS : 0);
@@ -702,6 +730,12 @@ static void play_remote(suite_scratch_t* scratch)
     char filename[MAX_FILENAME + 1];
     FILE* file = pick_file(LAYOUT_DIR, "OPEN REMOTE", filename);
     if(!file) return;
+    if(is_aircon_remote(filename))
+    {
+        fclose(file);
+        open_aircon(filename);
+        return;
+    }
 
     bool full_nec;
     uint16_t mask;
