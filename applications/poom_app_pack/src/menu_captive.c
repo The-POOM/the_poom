@@ -757,10 +757,17 @@ static void menu_captive_button_cb_(const poom_sbus_msg_t *msg, void *ctx)
     if((msg == NULL) || (msg->len < sizeof(button_event_msg_t))) return;
     button_event_msg_t button;
     memcpy(&button, msg->data, sizeof(button));
-    if(button.event != BUTTON_SINGLE_CLICK) return;
     captive_ui_event_t event = {.button = button.button};
     portENTER_CRITICAL(&s_event_lock);
-    if(s_accept_buttons) (void)xQueueSend(s_events, &event, 0);
+    if(s_accept_buttons)
+    {
+        /* Keyboard shortcuts: tap B deletes, hold B goes back, hold A is OK. */
+        if((s_ui != NULL) && (s_ui->view == VIEW_KEYBOARD))
+            event.button = poom_ui_keyboard_map_event(button.button, button.event);
+        else if(button.event != BUTTON_SINGLE_CLICK)
+            event.button = POOM_UI_KEYBOARD_KEY_NONE;
+        if(event.button != POOM_UI_KEYBOARD_KEY_NONE) (void)xQueueSend(s_events, &event, 0);
+    }
     portEXIT_CRITICAL(&s_event_lock);
 }
 

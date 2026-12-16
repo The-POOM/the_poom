@@ -931,6 +931,18 @@ static void menu_poom_wifi_scan_button_cb_(const poom_sbus_msg_t *msg, void *use
 
     (void)memcpy(&button_msg, msg->data, sizeof(button_msg));
 
+    if(s_menu_poom_wifi_scan_state == MENU_POOM_WIFI_SCAN_STATE_EDIT_PASSWORD)
+    {
+        /* Keyboard shortcuts: tap B deletes, hold B goes back, hold A is OK. */
+        const uint8_t kb_key = poom_ui_keyboard_map_event(button_msg.button, button_msg.event);
+        if(kb_key == POOM_UI_KEYBOARD_KEY_NONE)
+        {
+            return;
+        }
+        button_msg.button = kb_key;
+        button_msg.event = BUTTON_SINGLE_CLICK;
+    }
+
     if(button_msg.event == BUTTON_SINGLE_CLICK)
     {
         if(button_msg.button == BTN_B)

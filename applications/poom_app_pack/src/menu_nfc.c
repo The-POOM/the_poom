@@ -5992,7 +5992,17 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
     menu_nfc_button_msg_t ev;
     (void)memcpy(&ev, msg->data, sizeof(ev));
 
-    if (ev.event != BUTTON_SINGLE_CLICK)
+    if(s_state == MENU_NFC_STATE_AMIIBO_KEYBOARD)
+    {
+        /* Keyboard shortcuts: tap B deletes, hold B goes back, hold A is OK. */
+        const uint8_t key = poom_ui_keyboard_map_event(ev.button, ev.event);
+        if(key == POOM_UI_KEYBOARD_KEY_NONE)
+        {
+            return;
+        }
+        ev.button = key;
+    }
+    else if (ev.event != BUTTON_SINGLE_CLICK)
     {
         return;
     }
