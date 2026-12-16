@@ -18,6 +18,7 @@
 #include "freertos/task.h"
 #include "input_events.h"
 #include "ir_file.h"
+#include "menu_ir_aircon.h"
 #include "menu_ir_list_view.h"
 #include "poom_sbus.h"
 #include "poom_ui_keyboard.h"
@@ -1058,8 +1059,21 @@ static void run_identify(identify_t* app)
     else if(sd_card_mount() != ESP_OK) error = "SD unavailable";
     else
     {
+        const char* const kinds[] = {"TV", "Aircon"};
+        const int kind = choose("IR DISCOVERY", kinds, 2, 0);
+        if(kind < 0) return;
+        if(kind == 1)
+        {
+            /* The aircon flow reads the buttons itself. */
+            poom_sbus_unsubscribe_cb("input/button", button_callback, s_buttons);
+            menu_ir_aircon_discover();
+            xQueueReset(s_buttons);
+            (void)poom_sbus_subscribe_cb("input/button", button_callback, s_buttons);
+            return;
+        }
+
         const char* const modes[] = {"Mute", "Power On"};
-        const int mode = choose("IR DISCOVERY", modes, 2, 0);
+        const int mode = choose("TV DISCOVERY", modes, 2, 0);
         if(mode < 0) return;
 
         app->power_on = mode == 1;
