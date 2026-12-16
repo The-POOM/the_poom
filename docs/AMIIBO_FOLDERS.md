@@ -18,3 +18,14 @@ inside it, so Amiibo can be sorted into a folder per game.
 - Nothing is written to the SD card while browsing.
 - The emulator takes paths up to 127 characters, counted from `/sdcard`.
   A longer path shows "Path too long / Shorten names".
+
+## Search
+
+- A Search row sits at the top of every USE AMIIBO list. A opens the
+  on-screen keyboard; type part of a name and press OK.
+- Results list every folder and Amiibo whose name contains the text, in
+  the current folder and the folders inside it (up to 4 levels deep).
+  Matching ignores case.
+- A opens a result. B leaves the results and goes back to the folder.
+- "Search again..." at the top of the results opens the keyboard with the
+  last text.
