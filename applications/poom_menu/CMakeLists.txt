@@ -13,6 +13,7 @@ idf_component_register(
         esp_hw_support
         nvs_flash
         poom_app_pack
+        poom_boot_policy
         poom_breakout
         poom_arduboy_display
         poom_button_sound
