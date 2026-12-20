@@ -1795,6 +1795,16 @@ static void menu_ir_univ_task_(void* arg)
         menu_ir_univ_button_msg_t button_msg = {0};
         bool got_button = menu_ir_univ_pop_button_msg_(&button_msg, 50U);
 
+        if(got_button && ((s.screen == MENU_IR_UNIV_SCREEN_LEARN_NAME) ||
+                          (s.screen == MENU_IR_UNIV_SCREEN_NEW_REMOTE_NAME)))
+        {
+            /* Keyboard shortcuts: tap B deletes, hold B goes back, hold A is OK. */
+            const uint8_t kb_key = poom_ui_keyboard_map_event(button_msg.button, button_msg.event);
+            got_button = (kb_key != POOM_UI_KEYBOARD_KEY_NONE);
+            button_msg.button = kb_key;
+            button_msg.event = BUTTON_SINGLE_CLICK;
+        }
+
         if(got_button)
         {
             if(button_msg.event == BUTTON_PRESS_DOWN)
