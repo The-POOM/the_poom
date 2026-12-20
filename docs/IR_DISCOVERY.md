@@ -1,6 +1,6 @@
 # IR DISCOVERY
 
-IR DISCOVERY looks for a Mute or Power On signal that works with a TV you own or have permission to test. A Mute signal can be shared by many remotes. The results list shows every associated profile in the installed database, and tracks which buttons you confirm during the profile test.
+IR DISCOVERY first asks whether you are looking for a **TV** or an **Aircon**. For a TV, it looks for a Mute or Power On signal that works with a TV you own or have permission to test. A Mute signal can be shared by many remotes. The results list shows every associated profile in the installed database, and tracks which buttons you confirm during the profile test.
 
 ## Prepare the SD card
 
@@ -33,7 +33,7 @@ The checkout at `d126fb1b6f1e114c52b4a8c19839ea65e3a9c24d` produced 93 Mute sign
 
 ## Find and save a remote
 
-1. Open **THE ZEN → IR DISCOVERY**. Aim the POOM IR emitter at the TV, select **Mute**, and press **A**.
+1. Open **THE ZEN → IR DISCOVERY** and select **TV**. Aim the POOM IR emitter at the TV, select **Mute**, and press **A**.
 2. Press **A** during a group as soon as you see or hear a Mute response. On **ANY TV RESPONSE?**, select **YES** if the sound muted or unmuted, even if a later command restored it. Select **YES (Other Signal)** if the TV did something else. Either response narrows the group. **REPEAT** is selected by default on the group and individual confirmation screens. **B** stops the scan after any press already in flight.
 3. For the final candidates, press **A** to send each individual Mute command and select **YES** only when that press mutes or unmutes the sound. An individual **YES (Other Signal)** is kept for **VIEW OTHER HITS** after the scan. POOM keeps looking for Mute while retaining those responses for the current session. If a positive group cannot be reproduced, the scan returns to its untested candidates. When the scan runs out, choose **SLOW RETRY** for an 800 ms gap between commands or **RESTART** for the default 350 ms gap.
 4. Scroll through compatible profiles with **Up/Down** and open one with **A**. **Left/Right** moves a long profile label. Test the suggested command, or use **Up/Down** to choose another. The suggestion prefers a Volume command whose signal differs across profiles when available. Sending each command requires **A**.
@@ -41,11 +41,28 @@ The checkout at `d126fb1b6f1e114c52b4a8c19839ea65e3a9c24d` produced 93 Mute sign
 
 ## Identify from standby
 
-Open **THE ZEN → IR DISCOVERY** and select **Power On**. Put the TV in standby and press **A** at the group prompt. POOM tests the group automatically, pausing 0.75 seconds between signals. Press **A** as soon as the standby light changes or the TV starts to turn on. If the group finishes, answer **YES** if the TV powered on at any point, **NO** to advance, or **REPEAT** to retest the group. Use **B** to stop.
+Open **THE ZEN → IR DISCOVERY**, select **TV**, then **Power On**. Put the TV in standby and press **A** at the group prompt. POOM tests the group automatically, pausing 0.75 seconds between signals. Press **A** as soon as the standby light changes or the TV starts to turn on. If the group finishes, answer **YES** if the TV powered on at any point, **NO** to advance, or **REPEAT** to retest the group. Use **B** to stop.
 
 POOM narrows a positive group and asks you to put the TV back in standby before starting the next group. Once three or fewer candidates remain, send and confirm each individually. A confirmed candidate opens the compatible profile list. If needed, **SLOW RETRY** uses a 1.5-second gap. Dedicated Power On signals come first in the index, followed by power toggles, which can also turn a running TV off.
 
 For direct button shortcuts, import the saved Flipper file in [Remote Suite](REMOTE_SUITE.md).
+
+## Find an aircon
+
+Aircon remotes send the whole state (power, mode, temperature and fan) in every press, so aircon discovery needs no SD database. POOM builds each brand's frame itself and sends one safe state: **on, Cool, 24 °C, fan speed 1**.
+
+1. Open **THE ZEN → IR DISCOVERY**, select **Aircon**, then **Sweep all brands**. Aim the POOM at the aircon and press **A**.
+2. POOM sends the safe state once per brand protocol, 1.5 seconds apart. Press **A** as soon as the aircon beeps or starts. **B** stops the sweep.
+3. POOM then asks you to test the last two brands one at a time. Press **A** to send and answer **YES**, **REPEAT** or **NO**. If nothing matches, choose **SLOW RETRY** for a 3-second gap, **RESTART**, or **PICK MY BRAND** to test one brand directly. **Pick my brand** in the first menu does the same.
+4. On a match, select **SAVE** and name the remote. It is saved under `/ir/suite/<name>.ir` and opens from **REMOTE SUITE → OPEN REMOTE**, or straight away with **Open remote**.
+
+The aircon remote shows the mode icon, the temperature in large digits and the fan level on one screen, with the remote's name in the title bar. **Left/Right** picks mode, temperature or fan; **Up/Down** changes it. Changes are only sent when you press **A**. Tap **B** to turn the aircon off. Hold **B** for one second to exit. Every opening starts at Cool, 24 °C, fan 1.
+
+Supported protocols: Daikin, Mitsubishi Electric, Mitsubishi Heavy Industries (**Mitsu Heavy** for 152-bit SRK…ZS-style remotes, **Mitsu Heavy 2** for 88-bit SRK…ZJ-style remotes), Fujitsu, Panasonic, LG, Toshiba, Midea/Coolix (also used by many rebadged units), Gree, Samsung and Haier (YR-W02-style remotes).
+
+The Mitsubishi Heavy, Samsung and Haier encoders have not yet been tried on a unit. Their frames were checked byte for byte against public CC0 remote captures in [Flipper-IRDB](https://github.com/Lucaslhm/Flipper-IRDB). Hisense, Kelon, Hitachi, TCL, Carrier and Kelvinator are not included: the public captures found either use a power button that toggles (which a safe sweep cannot use), are single-button codes rather than full state, or could not be decoded with confidence.
+
+Fan speeds map to the brand's low, medium and high steps, plus **AUTO**. A saved aircon remote stores only the protocol name, never IR timings.
 
 ## Find a better profile on the POOM
 
