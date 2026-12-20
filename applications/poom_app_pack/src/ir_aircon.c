@@ -414,9 +414,10 @@ static esp_err_t encode_coolix_(const ir_aircon_state_t* state, ac_wave_t* wave)
 
 /* ---- Mitsubishi Heavy Industries (152 bits, SRK..ZS/ZSX remotes) -------- */
 /*
- * Untested on a unit. Layout and timings checked against public CC0 captures
- * of an RKX502A001-type remote (SRK35ZS-W) in Flipper-IRDB: five fixed bytes,
- * then seven (inverse, value) byte pairs, least significant bit first.
+ * Layout and timings from public CC0 captures of an RKX502A001-type remote
+ * (SRK35ZS-W) in Flipper-IRDB: five fixed bytes, then seven (inverse, value)
+ * byte pairs, least significant bit first. Checked on a unit against a read of
+ * its own remote, which sends 0x80 in the last pair where the capture has 0x81.
  */
 
 static void mhi_pair_(uint8_t* frame, size_t index, uint8_t value)
@@ -431,11 +432,11 @@ static esp_err_t encode_mhi152_(const ir_aircon_state_t* state, ac_wave_t* wave)
     static const uint8_t modes[IR_AIRCON_MODE_COUNT] = {1U, 4U, 2U, 3U};
     static const uint8_t fans[] = {0U, 1U, 2U, 3U, 4U};
     static const uint8_t sides[IR_AIRCON_SIDE_COUNT] = {
-        [IR_AIRCON_SIDE_SWING] = 0U, [IR_AIRCON_SIDE_FIXED] = 8U, [IR_AIRCON_SIDE_FAR_LEFT] = 1U,
+        [IR_AIRCON_SIDE_AUTO] = 0U, [IR_AIRCON_SIDE_FIXED] = 8U, [IR_AIRCON_SIDE_FAR_LEFT] = 1U,
         [IR_AIRCON_SIDE_LEFT] = 2U, [IR_AIRCON_SIDE_MIDDLE] = 3U, [IR_AIRCON_SIDE_RIGHT] = 4U,
         [IR_AIRCON_SIDE_FAR_RIGHT] = 5U, [IR_AIRCON_SIDE_3D] = 0U,
     };
-    /* Up/down: 0 swings, 1..5 top to bottom, 6 stops. */
+    /* Up/down: 0 automatic, 1..5 top to bottom, 6 stops. */
     uint8_t vane = 0U;
     if(state->vane == IR_AIRCON_VANE_FIXED) vane = 6U;
     else if(state->vane >= IR_AIRCON_VANE_TOP) vane = vane_position_(state);
@@ -447,7 +448,7 @@ static esp_err_t encode_mhi152_(const ir_aircon_state_t* state, ac_wave_t* wave)
     mhi_pair_(frame, 11, (uint8_t)((vane << 5) | three_d));
     mhi_pair_(frame, 13, (uint8_t)((vane << 5) | sides[state->side]));
     mhi_pair_(frame, 15, 0x00);
-    mhi_pair_(frame, 17, 0x81);
+    mhi_pair_(frame, 17, 0x80); /* 0x81 leaves the indoor unit's run lamp off. */
 
     wave_header_(wave, &timing);
     wave_bytes_lsb_(wave, &timing, frame, sizeof(frame));
@@ -571,8 +572,8 @@ static const ac_protocol_t s_protocols[] = {
      VANE_(AUTO) | VANE_(SWING) | VANE_POSITIONS_, SIDE_(SWING) | SIDE_(WIDE) | SIDE_POSITIONS_,
      IR_AIRCON_VANE_AUTO, IR_AIRCON_SIDE_MIDDLE},
     {"mhi152", "Mitsu Heavy", 17U, AC_CARRIER_HZ, encode_mhi152_, 4U,
-     VANE_(SWING) | VANE_(FIXED) | VANE_POSITIONS_, SIDE_(SWING) | SIDE_(FIXED) | SIDE_(3D) | SIDE_POSITIONS_,
-     IR_AIRCON_VANE_TOP, IR_AIRCON_SIDE_RIGHT},
+     VANE_(AUTO) | VANE_(FIXED) | VANE_POSITIONS_, SIDE_(AUTO) | SIDE_(FIXED) | SIDE_(3D) | SIDE_POSITIONS_,
+     IR_AIRCON_VANE_FIXED, IR_AIRCON_SIDE_AUTO},
     {"mhi88", "Mitsu Heavy 2", 17U, AC_CARRIER_HZ, encode_mhi88_, 3U,
      VANE_(SWING) | VANE_(FIXED) | VANE_POSITIONS_, SIDE_(SWING) | SIDE_(FIXED) | SIDE_(3D) | SIDE_POSITIONS_,
      IR_AIRCON_VANE_TOP, IR_AIRCON_SIDE_MIDDLE},

@@ -60,7 +60,7 @@ The aircon remote shows the mode icon, the temperature in large digits and the f
 
 Supported protocols: Daikin, Mitsubishi Electric, Mitsubishi Heavy Industries (**Mitsu Heavy** for 152-bit SRK…ZS-style remotes, **Mitsu Heavy 2** for 88-bit SRK…ZJ-style remotes), Fujitsu, Panasonic, LG, Toshiba, Midea/Coolix (also used by many rebadged units), Gree, Samsung and Haier (YR-W02-style remotes).
 
-The Mitsubishi Heavy, Samsung and Haier encoders have not yet been tried on a unit. Their frames were checked byte for byte against public CC0 remote captures in [Flipper-IRDB](https://github.com/Lucaslhm/Flipper-IRDB). Hisense, Kelon, Hitachi, TCL, Carrier and Kelvinator are not included: the public captures found either use a power button that toggles (which a safe sweep cannot use), are single-button codes rather than full state, or could not be decoded with confidence.
+The Mitsubishi Heavy, Samsung and Haier encoders were checked byte for byte against public CC0 remote captures in [Flipper-IRDB](https://github.com/Lucaslhm/Flipper-IRDB). **Mitsu Heavy** has also been checked on a unit against a read of its own remote. **Mitsu Heavy 2**, Samsung and Haier have not yet been tried on a unit. Hisense, Kelon, Hitachi, TCL, Carrier and Kelvinator are not included: the public captures found either use a power button that toggles (which a safe sweep cannot use), are single-button codes rather than full state, or could not be decoded with confidence.
 
 Each brand shows as many fan bars as its remote has fixed speeds, plus **AUTO** above the top speed:
 
@@ -68,7 +68,7 @@ Each brand shows as many fan bars as its remote has fixed speeds, plus **AUTO** 
 | --- | --- | --- | --- |
 | Daikin, Panasonic, Toshiba | 5 | Daikin: swing or fixed. Panasonic: auto or five positions | Daikin: swing or fixed |
 | Mitsubishi Electric | 4 | Auto, swing or five positions | Swing, wide or five positions |
-| Mitsu Heavy | 4 | Swing, fixed or five positions | Swing, fixed, 3D or five positions |
+| Mitsu Heavy | 4 | Auto, fixed or five positions | Auto, fixed, 3D or five positions |
 | Mitsu Heavy 2 | 3 | Swing, fixed or five positions | Swing, fixed, 3D or five positions |
 | Fujitsu | 3 | Swing or fixed | Swing or fixed |
 | Gree | 3 | Swing, fixed or five positions | — |
