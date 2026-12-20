@@ -8,6 +8,7 @@
  * aircon protocol until the unit responds. A match is saved to the Remote
  * Suite folder as a small Flipper-style header that names the protocol; the
  * remote screen then builds every frame from the state shown on the display.
+ * Read my remote shows the bytes the aircon's own remote sends, for comparison.
  */
 #include "menu_ir_aircon.h"
 
@@ -26,6 +27,7 @@
 #include "freertos/task.h"
 #include "input_events.h"
 #include "ir_aircon.h"
+#include "ir_rcv.h"
 #include "ir_tx.h"
 #include "menu_ir_list_view.h"
 #include "poom_sbus.h"
@@ -225,9 +227,64 @@ static esp_err_t send_state(ac_session_t* session, unsigned protocol, const ir_a
 
 /* ---- remote screen ---------------------------------------------------- */
 
-enum { FOCUS_MODE, FOCUS_TEMP, FOCUS_FAN, FOCUS_COUNT };
+enum { FOCUS_MODE, FOCUS_TEMP, FOCUS_FAN, FOCUS_VANE, FOCUS_SIDE, FOCUS_COUNT };
 
 static const char* const s_mode_names[IR_AIRCON_MODE_COUNT] = {"COOL", "HEAT", "DRY", "FAN"};
+static const char* const s_vane_names[IR_AIRCON_VANE_COUNT] = {
+    "AUTO", "SWING", "FIXED", "TOP", "HIGH", "MIDDLE", "LOW", "BOTTOM",
+};
+static const char* const s_side_names[IR_AIRCON_SIDE_COUNT] = {
+    "AUTO", "SWING", "FIXED", "FAR L", "LEFT", "MIDDLE", "RIGHT", "FAR R", "WIDE", "3D",
+};
+
+/** Count the airflow settings a protocol can send in one direction. */
+static unsigned airflow_options(unsigned protocol, bool side)
+{
+    unsigned count = 0;
+    const unsigned total = side ? IR_AIRCON_SIDE_COUNT : IR_AIRCON_VANE_COUNT;
+    for(unsigned value = 0; value < total; ++value)
+        if(side ? ir_aircon_side_supported(protocol, (uint8_t)value) : ir_aircon_vane_supported(protocol, (uint8_t)value))
+            ++count;
+    return count;
+}
+
+/** Airflow fields only show when the brand offers a choice. */
+static bool focus_visible(unsigned protocol, unsigned focus)
+{
+    if(focus == FOCUS_VANE) return airflow_options(protocol, false) > 1U;
+    if(focus == FOCUS_SIDE) return airflow_options(protocol, true) > 1U;
+    return focus < FOCUS_COUNT;
+}
+
+static unsigned next_focus(unsigned protocol, unsigned focus, bool forward)
+{
+    do
+    {
+        focus = (focus + (forward ? 1U : FOCUS_COUNT - 1U)) % FOCUS_COUNT;
+    } while(!focus_visible(protocol, focus));
+    return focus;
+}
+
+/** Small two-headed arrow: up/down when `vertical`, otherwise left/right. */
+static void draw_airflow_icon(int16_t x, int16_t y, bool vertical)
+{
+    if(vertical)
+    {
+        poom_arduboy_draw_line(x + 2, y, x + 2, y + 6, WHITE);
+        poom_arduboy_draw_line(x, y + 2, x + 2, y, WHITE);
+        poom_arduboy_draw_line(x + 4, y + 2, x + 2, y, WHITE);
+        poom_arduboy_draw_line(x, y + 4, x + 2, y + 6, WHITE);
+        poom_arduboy_draw_line(x + 4, y + 4, x + 2, y + 6, WHITE);
+    }
+    else
+    {
+        poom_arduboy_draw_line(x, y + 3, x + 6, y + 3, WHITE);
+        poom_arduboy_draw_line(x, y + 3, x + 2, y + 1, WHITE);
+        poom_arduboy_draw_line(x, y + 3, x + 2, y + 5, WHITE);
+        poom_arduboy_draw_line(x + 6, y + 3, x + 4, y + 1, WHITE);
+        poom_arduboy_draw_line(x + 6, y + 3, x + 4, y + 5, WHITE);
+    }
+}
 
 static void draw_mode_icon(uint8_t mode, int16_t cx, int16_t cy)
 {
@@ -267,7 +324,8 @@ static void draw_mode_icon(uint8_t mode, int16_t cx, int16_t cy)
     }
 }
 
-static void draw_remote(const char* title, const ir_aircon_state_t* state, unsigned focus, const char* status)
+static void draw_remote(unsigned protocol, const char* title, const ir_aircon_state_t* state, unsigned focus,
+                        const char* status)
 {
     char heading[AC_NAME_SIZE];
     snprintf(heading, sizeof(heading), "%s", title);
@@ -287,30 +345,58 @@ static void draw_remote(const char* title, const ir_aircon_state_t* state, unsig
     poom_arduboy_draw_circle(81, 17, 1, WHITE);
     text_at(84, 16, "C");
 
-    /* Fan: three bars of rising height, filled up to the level. */
-    for(unsigned bar = 0; bar < 3U; ++bar)
+    /* Fan: one bar per speed, rising in height, filled up to the level. */
+    const unsigned levels = ir_aircon_protocol_fan_levels(protocol);
+    const int16_t step = levels <= 3U ? 9 : (levels == 4U ? 8 : 7);
+    const int16_t left = (int16_t)(92 + (36 - ((int16_t)levels * step - 3)) / 2);
+    for(unsigned bar = 0; bar < levels; ++bar)
     {
-        const int16_t x = (int16_t)(97 + bar * 9);
-        const int16_t height = (int16_t)(6 + bar * 6);
+        const int16_t x = (int16_t)(left + (int16_t)bar * step);
+        const int16_t height = (int16_t)(18 * (bar + 1U) / levels);
         const int16_t y = (int16_t)(32 - height);
         if(state->fan != IR_AIRCON_FAN_AUTO && bar < state->fan)
-            poom_arduboy_fill_rect(x, y, 6, height, WHITE);
+            poom_arduboy_fill_rect(x, y, step - 3, height, WHITE);
         else
-            poom_arduboy_draw_rect(x, y, 6, height, WHITE);
+            poom_arduboy_draw_rect(x, y, step - 3, height, WHITE);
     }
-    text_at(state->fan == IR_AIRCON_FAN_AUTO ? 97 : 100, 35,
+    text_at(state->fan == IR_AIRCON_FAN_AUTO ? 98 : 101, 35,
             state->fan == IR_AIRCON_FAN_AUTO ? "AUTO" : "FAN");
 
-    static const int16_t boxes[FOCUS_COUNT][2] = {{0, 38}, {38, 54}, {92, 36}};
-    poom_arduboy_draw_rect(boxes[focus][0], 13, boxes[focus][1], 32, WHITE);
+    /* Airflow: up/down on the left, left/right on the right. */
+    if(focus_visible(protocol, FOCUS_VANE))
+    {
+        draw_airflow_icon(3, 46, true);
+        text_at(11, 46, s_vane_names[state->vane < IR_AIRCON_VANE_COUNT ? state->vane : 0]);
+    }
+    if(focus_visible(protocol, FOCUS_SIDE))
+    {
+        draw_airflow_icon(67, 46, false);
+        text_at(77, 46, s_side_names[state->side < IR_AIRCON_SIDE_COUNT ? state->side : 0]);
+    }
 
-    text_at(0, 47, "A:SEND B:OFF");
-    if(status) text_at((int16_t)(128 - 6 * (int16_t)strlen(status)), 47, status);
-    text_at(0, 56, "HOLD B:EXIT");
+    static const int16_t boxes[FOCUS_COUNT][4] = {
+        {0, 13, 38, 31}, {38, 13, 54, 31}, {92, 13, 36, 31}, {0, 44, 64, 11}, {64, 44, 64, 11},
+    };
+    poom_arduboy_draw_rect(boxes[focus][0], boxes[focus][1], boxes[focus][2], boxes[focus][3], WHITE);
+
+    text_at(0, 56, "A:SEND B:OFF");
+    if(status) text_at((int16_t)(128 - 6 * (int16_t)strlen(status)), 56, status);
     poom_arduboy_display();
 }
 
-static void adjust(ir_aircon_state_t* state, unsigned focus, bool up, uint8_t min_temp)
+/** Step to the next airflow setting the protocol supports, wrapping round. */
+static uint8_t next_airflow(unsigned protocol, bool side, uint8_t value, bool up)
+{
+    const unsigned total = side ? IR_AIRCON_SIDE_COUNT : IR_AIRCON_VANE_COUNT;
+    for(unsigned tries = 0; tries < total; ++tries)
+    {
+        value = (uint8_t)((value + (up ? 1U : total - 1U)) % total);
+        if(side ? ir_aircon_side_supported(protocol, value) : ir_aircon_vane_supported(protocol, value)) break;
+    }
+    return value;
+}
+
+static void adjust(unsigned protocol, ir_aircon_state_t* state, unsigned focus, bool up, uint8_t min_temp)
 {
     switch(focus)
     {
@@ -321,15 +407,17 @@ static void adjust(ir_aircon_state_t* state, unsigned focus, bool up, uint8_t mi
             if(up && state->temp < IR_AIRCON_MAX_TEMP) ++state->temp;
             if(!up && state->temp > min_temp) --state->temp;
             break;
+        case FOCUS_VANE: state->vane = next_airflow(protocol, false, state->vane, up); break;
+        case FOCUS_SIDE: state->side = next_airflow(protocol, true, state->side, up); break;
         default:
         {
-            /* Order: 1, 2, 3, AUTO. Up raises the speed, down lowers it. */
-            static const uint8_t order[] = {IR_AIRCON_FAN_1, IR_AIRCON_FAN_2, IR_AIRCON_FAN_3, IR_AIRCON_FAN_AUTO};
-            unsigned position = 0;
-            while(position + 1U < sizeof(order) && order[position] != state->fan) ++position;
-            if(up && position + 1U < sizeof(order)) ++position;
+            /* Order: 1 .. top speed, then AUTO. Up raises the speed, down lowers it. */
+            const unsigned levels = ir_aircon_protocol_fan_levels(protocol);
+            unsigned position = state->fan == IR_AIRCON_FAN_AUTO ? levels : state->fan - 1U;
+            if(position > levels) position = levels;
+            if(up && position < levels) ++position;
             if(!up && position > 0U) --position;
-            state->fan = order[position];
+            state->fan = position == levels ? IR_AIRCON_FAN_AUTO : (uint8_t)(position + 1U);
             break;
         }
     }
@@ -338,7 +426,7 @@ static void adjust(ir_aircon_state_t* state, unsigned focus, bool up, uint8_t mi
 /** Run the remote screen until B is held. */
 static void remote_screen(ac_session_t* session, unsigned protocol, const char* title)
 {
-    ir_aircon_state_t state = ir_aircon_safe_state();
+    ir_aircon_state_t state = ir_aircon_protocol_start_state(protocol);
     const uint8_t min_temp = ir_aircon_protocol_min_temp(protocol);
     if(state.temp < min_temp) state.temp = min_temp;
     unsigned focus = FOCUS_TEMP;
@@ -349,7 +437,7 @@ static void remote_screen(ac_session_t* session, unsigned protocol, const char* 
     xQueueReset(s_keys);
     while(true)
     {
-        draw_remote(title, &state, focus, status);
+        draw_remote(protocol, title, &state, focus, status);
         TickType_t wait = portMAX_DELAY;
         if(b_down)
         {
@@ -383,11 +471,11 @@ static void remote_screen(ac_session_t* session, unsigned protocol, const char* 
         if(key.event != AC_PRESS_DOWN) continue;
         switch(key.button)
         {
-            case BUTTON_LEFT: focus = (focus + FOCUS_COUNT - 1U) % FOCUS_COUNT; break;
-            case BUTTON_RIGHT: focus = (focus + 1U) % FOCUS_COUNT; break;
+            case BUTTON_LEFT: focus = next_focus(protocol, focus, false); break;
+            case BUTTON_RIGHT: focus = next_focus(protocol, focus, true); break;
             case BUTTON_UP:
             case BUTTON_DOWN:
-                adjust(&state, focus, key.button == BUTTON_UP, min_temp);
+                adjust(protocol, &state, focus, key.button == BUTTON_UP, min_temp);
                 status = "CHANGED";
                 break;
             case BUTTON_A:
@@ -600,6 +688,191 @@ static void save_match(ac_session_t* session, unsigned protocol)
     if(pick("REMOTE SAVED", done, 2, 0) == 0) remote_screen(session, protocol, name);
 }
 
+/* ---- read my remote ---------------------------------------------------- */
+/*
+ * Captures one press of the aircon's own remote and shows its bytes, so a
+ * brand that half-works (for example a lamp that stays off) can be compared
+ * with what the POOM sends. Each read is also appended to AC_READ_LOG.
+ */
+#if defined(PIN_NUM_IR_RX)
+
+#define AC_READ_LOG SD_CARD_PATH "/ir/aircon_reads.txt"
+#define AC_READ_LINES 40U
+#define AC_READ_COLUMNS 22U
+#define AC_READ_ROWS 5U
+#define AC_READ_LONG_US 2500U /* Longer marks or spaces start a new block. */
+#define AC_READ_ONE_US 800U   /* Longer spaces after a short mark are a 1. */
+
+typedef struct
+{
+    char lines[AC_READ_LINES][AC_READ_COLUMNS];
+    unsigned count;
+} ac_read_text_t;
+
+static void read_add_line(ac_read_text_t* text, const char* line)
+{
+    if(text->count < AC_READ_LINES) snprintf(text->lines[text->count++], AC_READ_COLUMNS, "%s", line);
+}
+
+/** Name the remotes we can already tell apart by their fixed opening bytes. */
+static const char* read_guess(const uint8_t* bytes, unsigned length)
+{
+    if(length >= 4U && bytes[0] == 0x52 && bytes[1] == 0xAE && bytes[2] == 0xC3)
+    {
+        if(bytes[3] == 0x1A) return "Mitsu Heavy";
+        if(bytes[3] == 0x26) return "Mitsu Heavy 2";
+    }
+    return NULL;
+}
+
+static void read_add_block(ac_read_text_t* text, const uint8_t* bytes, unsigned bits)
+{
+    if(bits < 8U) return;
+    const unsigned length = (bits + 7U) / 8U;
+    char line[40];
+    const char* guess = read_guess(bytes, length);
+    if(guess) snprintf(line, sizeof(line), "%s %ub", guess, bits);
+    else snprintf(line, sizeof(line), "%u bits", bits);
+    read_add_line(text, line);
+    for(unsigned i = 0; i < length; i += 6U)
+    {
+        unsigned used = 0;
+        for(unsigned j = i; j < length && j < i + 6U; ++j)
+            used += (unsigned)snprintf(line + used, sizeof(line) - used, j == i ? "%02X" : " %02X", bytes[j]);
+        read_add_line(text, line);
+    }
+}
+
+/** Turn RAW timings into hex bytes, least significant bit first, one block per header. */
+static void read_decode(const ir_raw_signal_t* raw, ac_read_text_t* text)
+{
+    uint8_t bytes[64];
+    unsigned bits = 0;
+    memset(bytes, 0, sizeof(bytes));
+    text->count = 0;
+    for(size_t i = 0; i + 1U < raw->count; i += 2U)
+    {
+        const uint32_t mark = raw->timings_us[i];
+        const uint32_t space = raw->timings_us[i + 1U];
+        if(mark >= AC_READ_LONG_US || space >= AC_READ_LONG_US)
+        {
+            read_add_block(text, bytes, bits);
+            bits = 0;
+            memset(bytes, 0, sizeof(bytes));
+            continue;
+        }
+        if(bits < sizeof(bytes) * 8U)
+        {
+            if(space > AC_READ_ONE_US) bytes[bits / 8U] |= (uint8_t)(1U << (bits % 8U));
+            ++bits;
+        }
+    }
+    read_add_block(text, bytes, bits);
+    if(text->count == 0U) read_add_line(text, "No data bits found");
+}
+
+static bool read_save(const ac_read_text_t* text, const ir_raw_signal_t* raw)
+{
+    sd_card_begin();
+    if(sd_card_is_not_mounted() && sd_card_mount() != ESP_OK) return false;
+    if(sd_card_create_dir("/ir") != ESP_OK) return false;
+    FILE* file = fopen(AC_READ_LOG, "a");
+    if(!file) return false;
+    fprintf(file, "# Aircon remote read\n");
+    for(unsigned i = 0; i < text->count; ++i) fprintf(file, "%s\n", text->lines[i]);
+    fprintf(file, "raw:");
+    for(size_t i = 0; i < raw->count; ++i) fprintf(file, " %lu", (unsigned long)raw->timings_us[i]);
+    fprintf(file, "\n\n");
+    return fclose(file) == 0;
+}
+
+static void read_draw(const ac_read_text_t* text, unsigned top, bool saved)
+{
+    menu_ir_list_header(saved ? "REMOTE READ: SAVED" : "REMOTE READ");
+    for(unsigned row = 0; row < AC_READ_ROWS && top + row < text->count; ++row)
+        text_at(0, (int16_t)(13 + row * 9), text->lines[top + row]);
+    text_at(0, 56, text->count > AC_READ_ROWS ? "A:AGAIN B:BACK UP/DN" : "A:AGAIN B:BACK");
+    poom_arduboy_display();
+}
+
+/** Show one read until A (read again) or B (back). Return true for A. */
+static bool read_show(const ac_read_text_t* text, bool saved)
+{
+    unsigned top = 0;
+    while(true)
+    {
+        read_draw(text, top, saved);
+        const uint8_t key = next_press();
+        if(key == BUTTON_A) return true;
+        if(key == BUTTON_B) return false;
+        if(key == BUTTON_DOWN && top + AC_READ_ROWS < text->count) ++top;
+        if(key == BUTTON_UP && top > 0U) --top;
+    }
+}
+
+static void read_my_remote(void)
+{
+    static ac_read_text_t text;
+    ir_rcv_config_t config = ir_rcv_default_config();
+    config.gpio = PIN_NUM_IR_RX;
+    config.clk_hz = 500000U;
+    config.pulse_max_ns = 60000000U;
+    config.buffer_symbols = IR_RAW_MAX_TIMINGS / 2U + 1U;
+    while(true)
+    {
+        ir_rcv_handle_t receiver = {0};
+        if(ir_rcv_init(&receiver, &config, "ir_aircon_rx") != ESP_OK) break;
+        if(ir_rcv_start(&receiver, &config) != ESP_OK)
+        {
+            ir_rcv_deinit(&receiver);
+            break;
+        }
+        menu_ir_list_header("READ MY REMOTE");
+        text_at(0, 16, "Aim your aircon's");
+        text_at(0, 26, "remote at the POOM");
+        text_at(0, 36, "and press ON");
+        text_at(0, 56, "B:BACK");
+        poom_arduboy_display();
+        xQueueReset(s_keys);
+        ir_raw_signal_t* raw = NULL;
+        bool stop = false;
+        while(!raw && !stop)
+        {
+            rmt_rx_done_event_data_t rx = {0};
+            if(ir_rcv_wait(&receiver, &rx, 200U))
+            {
+                /* A short burst is noise or a partial press; keep listening. */
+                if(rx.num_symbols < 20U ||
+                   ir_raw_signal_from_capture(rx.received_symbols, rx.num_symbols, receiver.buffer_symbols,
+                                              config.clk_hz, &raw) != ESP_OK)
+                {
+                    raw = NULL;
+                    if(ir_rcv_start(&receiver, &config) != ESP_OK) stop = true;
+                }
+            }
+            ac_key_t key;
+            while(xQueueReceive(s_keys, &key, 0) == pdPASS)
+                if(key.button == BUTTON_B && key.event == AC_PRESS_DOWN) stop = true;
+        }
+        ir_rcv_deinit(&receiver);
+        if(!raw) break;
+        read_decode(raw, &text);
+        const bool saved = read_save(&text, raw);
+        free(raw);
+        if(!read_show(&text, saved)) break;
+    }
+    xQueueReset(s_keys);
+}
+
+#else
+
+static void read_my_remote(void)
+{
+    prompt("READ MY REMOTE", "No IR receiver", "", "A:OK        B:BACK");
+}
+
+#endif
+
 void menu_ir_aircon_discover(void)
 {
     if(!input_begin()) return;
@@ -610,14 +883,19 @@ void menu_ir_aircon_discover(void)
         input_end();
         return;
     }
-    static const char* const options[] = {"Sweep all brands", "Pick my brand"};
+    static const char* const options[] = {"Sweep all brands", "Pick my brand", "Read my remote"};
     static const char* const retry[] = {"SLOW RETRY", "RESTART", "PICK MY BRAND"};
     unsigned selected = 0;
     while(true)
     {
-        const int choice = pick("AIRCON DISCOVERY", options, 2, selected);
+        const int choice = pick("AIRCON DISCOVERY", options, 3, selected);
         if(choice < 0) break;
         selected = (unsigned)choice;
+        if(choice == 2)
+        {
+            read_my_remote();
+            continue;
+        }
         int found = AC_STOPPED;
         if(choice == 1) found = pick_brand(&session);
         else if(prompt("AIRCON DISCOVERY", "Point POOM at aircon", "Sends COOL 24C FAN 1",
