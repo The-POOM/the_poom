@@ -21,6 +21,7 @@
 #include "poom_ble_keyboard.h"
 #include "poom_button_sound.h"
 #include "poom_led_rainbow.h"
+#include "poom_ui_menu.h"
 
 #include "menu_air_ble.h"
 #include "menu_ble_control.h"
@@ -50,6 +51,7 @@
 #include "menu_i2c_scan.h"
 #include "menu_ir_universal.h"
 #include "menu_imu_monitor.h"
+#include "menu_polterpoom.h"
 #include "menu_ws2812_color.h"
 #include "menu_lua.h"
 #include "menu_karma.h"
@@ -429,6 +431,34 @@ static void draw_footer_(const char *left, const char *right)
     if (right)
     {
         draw_text_(80, 56, right, WHITE, BLACK);
+    }
+}
+
+/** Draws the three controls using the same compact font and key glyphs as NFC. */
+static void draw_submenu_footer_(bool reordering)
+{
+    const char *const controls[3] = {
+        reordering ? "|MOVE" : "|CHOOSE",
+        reordering ? "[SAVE" : "[SEL",
+        reordering ? "]CANCEL" : ">MOVE",
+    };
+    int16_t widths[3];
+    int16_t total = 0;
+
+    poom_arduboy_fill_rect(0, 54, ARDUBOY_WIDTH, 10, BLACK);
+
+    for (size_t i = 0; i < 3U; ++i)
+    {
+        widths[i] = poom_ui_text_width(controls[i]);
+        total = (int16_t)(total + widths[i]);
+    }
+
+    const int16_t gap = (int16_t)((124 - total) / 2);
+    int16_t x = 2;
+    for (size_t i = 0; i < 3U; ++i)
+    {
+        poom_ui_text_draw(x, 56, controls[i], WHITE);
+        x = (int16_t)(x + widths[i] + gap);
     }
 }
 
@@ -1138,6 +1168,18 @@ static void action_wardrive_node_(void)
 }
 
 /**
+ * @brief Internal helper for `action_polterpoom`.
+ *
+ * @return void
+ */
+static void action_polterpoom_(void)
+{
+    detach_menu_();
+    vTaskDelay(pdMS_TO_TICKS(180U));
+    menu_polterpoom_show();
+}
+
+/**
  * @brief Internal helper for `action_imu_monitor`.
  *
  * @return void
@@ -1294,6 +1336,7 @@ static const poom_menu_item_t s_apps_beast[] = {
 
 static const poom_menu_item_t s_apps_zen[] = {
     {"MIDI", action_midi_},
+    {"POLTERPOOM", action_polterpoom_},
 //    {"HARMONY", action_midi_harmony_},
 //    {"TONE", action_tone_},
     {"CONTROL", action_control_music_},
@@ -1647,7 +1690,7 @@ static void render_submenu_(void)
         draw_text_((sel && s_reordering) ? 10 : 2, y, sub->items[menu_order_index_(s_sub_mode, idx)].label, fg, bg);
     }
 
-    draw_footer_(s_reordering ? "A SAVE" : "A SEL", s_reordering ? "B CANCEL" : (s_sub_mode < MENU_ORDER_MODES ? "R MOVE" : "B BACK"));
+    draw_submenu_footer_(s_reordering);
     poom_arduboy_display();
 }
 

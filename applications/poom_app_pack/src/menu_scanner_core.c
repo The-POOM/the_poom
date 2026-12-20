@@ -18,6 +18,7 @@
 #include "input_events.h"
 #include "poom_sbus.h"
 #include "poom_scanner_core.h"
+#include "poom_ui_menu.h"
 
 #define POOM_MENU_RESUME_TOPIC "poom/menu/resume"
 
@@ -25,18 +26,15 @@
 #define MENU_SCANNER_STACK (3328U)
 #define MENU_SCANNER_PRIO (4U)
 
-#define HEADER_H (11)
-#define BOX_Y (12)
-#define BOX_H (42)
-
 #define LIST_Y0 (14)
 #define ROW_STEP (8)
 #define ROW_HILITE_H (8)
 #define VISIBLE_ROWS (5)
 
-#define BAR_X (82)
-#define BAR_W (44)
+#define BAR_X (70)
+#define BAR_W (28)
 #define BAR_H (6)
+#define CHANNEL_RSSI_RIGHT (119)
 
 #ifndef BTN_A
 #define BTN_A (0U)
@@ -66,7 +64,6 @@ typedef enum
     MENU_SCANNER_STATE_SELECT = 0,
     MENU_SCANNER_STATE_CHANNELS,
     MENU_SCANNER_STATE_WIFI_AIR,
-    MENU_SCANNER_STATE_FRAME_MIX,
 } menu_scanner_state_t;
 
 typedef struct
@@ -87,9 +84,16 @@ static char s_status[18] = "READY";
 static int s_chan_selected = 0;
 static int s_chan_scroll = 0;
 static uint8_t s_wifi_selected_channel = 1U;
+static uint8_t s_ieee_selected_channel = POOM_SCANNER_CORE_IEEE802154_CH_MIN;
+static uint8_t* s_channel_order = NULL;
+static int s_channel_order_count = 0;
 static TickType_t s_wifi_air_window_tick = 0U;
 static bool s_wifi_air_has_sample = false;
 static poom_scanner_core_wifi_air_stats_t* s_wifi_air_stats = NULL;
+static portMUX_TYPE s_scanner_input_lock = portMUX_INITIALIZER_UNLOCKED;
+static uint8_t s_wifi_air_page = 0U;
+
+static const char* const s_wifi_air_tabs[] = {"SUMMARY", "FRAMES"};
 
 static void menu_scanner_button_cb_(const poom_sbus_msg_t* msg, void* user_ctx);
 static void menu_scanner_ui_task_(void* arg);
@@ -117,6 +121,30 @@ static void menu_scanner_wifi_air_free_(void)
     s_wifi_air_stats = NULL;
 }
 
+static bool menu_scanner_channel_order_alloc_(void)
+{
+    if(s_channel_order != NULL)
+    {
+        return true;
+    }
+
+    s_channel_order = malloc(POOM_SCANNER_CORE_WIFI_CH_COUNT * sizeof(*s_channel_order));
+    if((s_channel_order == NULL) || !esp_ptr_internal(s_channel_order))
+    {
+        free(s_channel_order);
+        s_channel_order = NULL;
+        return false;
+    }
+    return true;
+}
+
+static void menu_scanner_channel_order_free_(void)
+{
+    free(s_channel_order);
+    s_channel_order = NULL;
+    s_channel_order_count = 0;
+}
+
 /**
  * @brief Returns the display label for the current state.
  *
@@ -136,16 +164,25 @@ static const char* menu_scanner_mode_label_(uint8_t selected)
  */
 static void menu_scanner_draw_frame_(const char* title)
 {
+    (void)title;
     poom_arduboy_clear();
     poom_arduboy_set_text_size(1);
+}
 
-    poom_arduboy_set_cursor(18, 2);
-    (void)poom_arduboy_print(title ? title : "SCANNER");
-    poom_arduboy_fill_rect(0, 0, ARDUBOY_WIDTH, HEADER_H, INVERT);
-
-    poom_arduboy_set_cursor(92, 2);
-
-    poom_arduboy_draw_rect(0, BOX_Y, ARDUBOY_WIDTH, BOX_H, WHITE);
+static void menu_scanner_finish_(const char* title,
+                                 const char* right,
+                                 const char* control_ud,
+                                 const char* control_a,
+                                 const char* control_r,
+                                 const char* control_b)
+{
+    poom_ui_frame_t frame;
+    poom_ui_frame_init(&frame);
+    poom_ui_frame_header(&frame, title);
+    frame.right = right;
+    poom_ui_frame_controls_ex(&frame, control_ud, control_a, control_r,
+                              control_b);
+    poom_ui_frame_finish(&frame);
 }
 
 /**
@@ -181,17 +218,7 @@ static void menu_scanner_render_select_(void)
         }
     }
 
-    if(strcmp(s_status, "READY") != 0)
-    {
-        poom_arduboy_set_cursor(2, 42);
-        (void)poom_arduboy_print(s_status);
-    }
-
-    poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(F("A:SELECT"));
-    poom_arduboy_set_cursor(72, 56);
-    (void)poom_arduboy_print(F("B:EXIT"));
-
+    menu_scanner_finish_("SCAN CHANNELS", NULL, NULL, "SELECT", NULL, "BACK");
     poom_arduboy_display();
 }
 
@@ -352,7 +379,71 @@ typedef struct
     uint8_t channel;
     uint32_t count;
     uint8_t pct;
+    int16_t rssi_avg_dbm;
+    int8_t rssi_max_dbm;
 } menu_scanner_chan_entry_t;
+
+static void menu_scanner_format_count_(char* out, size_t out_len, uint32_t count)
+{
+    if((out == NULL) || (out_len == 0U))
+    {
+        return;
+    }
+
+    if(count >= 1000000U)
+    {
+        (void)snprintf(out, out_len, "%luM", (unsigned long)(count / 1000000U));
+    }
+    else if(count >= 1000U)
+    {
+        (void)snprintf(out, out_len, "%luK", (unsigned long)(count / 1000U));
+    }
+    else
+    {
+        (void)snprintf(out, out_len, "%lu", (unsigned long)count);
+    }
+}
+
+static void menu_scanner_draw_channel_row_(const menu_scanner_chan_entry_t* entry,
+                                           int16_t y,
+                                           bool selected)
+{
+    if(entry == NULL)
+    {
+        return;
+    }
+
+    char channel[8];
+    char count[8];
+    char percent[8];
+    char rssi[8];
+    (void)snprintf(channel, sizeof(channel), "C%u", (unsigned)entry->channel);
+    menu_scanner_format_count_(count, sizeof(count), entry->count);
+    (void)snprintf(percent, sizeof(percent), "%u%%", (unsigned)entry->pct);
+    if(entry->count == 0U)
+    {
+        (void)snprintf(rssi, sizeof(rssi), "--");
+    }
+    else
+    {
+        (void)snprintf(rssi, sizeof(rssi), "%d", (int)entry->rssi_avg_dbm);
+    }
+
+    poom_arduboy_draw_tiny_text(2, (int16_t)(y + 1), channel, WHITE);
+    poom_arduboy_draw_tiny_text(20, (int16_t)(y + 1), count, WHITE);
+    poom_arduboy_draw_tiny_text(46, (int16_t)(y + 1), percent, WHITE);
+    menu_scanner_draw_pct_bar_(BAR_X, y, BAR_W, BAR_H, entry->pct);
+    poom_arduboy_draw_tiny_text(
+        (int16_t)(CHANNEL_RSSI_RIGHT - poom_arduboy_tiny_text_width(rssi)),
+        (int16_t)(y + 1),
+        rssi,
+        WHITE);
+
+    if(selected)
+    {
+        poom_arduboy_fill_rect(0, (int16_t)(y - 1), ARDUBOY_WIDTH, ROW_HILITE_H, INVERT);
+    }
+}
 
 /**
  * @brief Sorts internal items for this menu module.
@@ -390,6 +481,44 @@ static void menu_scanner_sort_entries_desc_(menu_scanner_chan_entry_t *entries, 
     }
 }
 
+static int menu_scanner_find_channel_(const menu_scanner_chan_entry_t* entries,
+                                      int count,
+                                      uint8_t channel)
+{
+    if(entries == NULL)
+    {
+        return -1;
+    }
+
+    for(int i = 0; i < count; i++)
+    {
+        if(entries[i].channel == channel)
+        {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void menu_scanner_commit_selected_channel_(void)
+{
+    if((s_channel_order == NULL) ||
+       (s_chan_selected < 0) ||
+       (s_chan_selected >= s_channel_order_count))
+    {
+        return;
+    }
+
+    if(s_selected == 0U)
+    {
+        s_wifi_selected_channel = s_channel_order[s_chan_selected];
+    }
+    else
+    {
+        s_ieee_selected_channel = s_channel_order[s_chan_selected];
+    }
+}
+
 /**
  * @brief Renders the current menu state.
  *
@@ -398,6 +527,7 @@ static void menu_scanner_sort_entries_desc_(menu_scanner_chan_entry_t *entries, 
 static void menu_scanner_render_channels_wifi_(void)
 {
     poom_scanner_core_wifi_stats_t st;
+    (void)memset(&st, 0, sizeof(st));
     (void)poom_scanner_core_get_wifi_stats(&st);
 
     uint32_t total = 0U;
@@ -417,6 +547,8 @@ static void menu_scanner_render_channels_wifi_(void)
         entries[i].channel = st.channels[i];
         entries[i].count = st.packet_count[i];
         entries[i].pct = 0U;
+        entries[i].rssi_avg_dbm = st.rssi_avg_dbm[i];
+        entries[i].rssi_max_dbm = st.rssi_max_dbm[i];
         total += entries[i].count;
     }
     for(int i = 0; i < count; i++)
@@ -424,11 +556,32 @@ static void menu_scanner_render_channels_wifi_(void)
         entries[i].pct = (total > 0U) ? (uint8_t)(((uint64_t)entries[i].count * 100ULL) / (uint64_t)total) : 0U;
     }
     menu_scanner_sort_entries_desc_(entries, count);
+    s_channel_order_count = count;
+    if(s_channel_order != NULL)
+    {
+        for(int i = 0; i < count; i++)
+        {
+            s_channel_order[i] = entries[i].channel;
+        }
+    }
 
-    (void)snprintf(s_status, sizeof(s_status), "T%lu", (unsigned long)total);
+    const int selected_index = menu_scanner_find_channel_(entries, count, s_wifi_selected_channel);
+    s_chan_selected = (selected_index >= 0) ? selected_index : 0;
     menu_scanner_draw_frame_("SCAN WIFI");
 
+    const int pages = (count > 0) ? ((count + VISIBLE_ROWS - 1) / VISIBLE_ROWS) : 1;
     menu_scanner_channels_adjust_scroll_(count);
+    char total_text[8];
+    char header[18];
+    const uint8_t page = (uint8_t)((s_chan_selected / VISIBLE_ROWS) + 1);
+    const uint8_t page_count = (uint8_t)pages;
+    menu_scanner_format_count_(total_text, sizeof(total_text), total);
+    (void)snprintf(header,
+                   sizeof(header),
+                   "T%s P%u/%u",
+                   total_text,
+                   (unsigned)page,
+                   (unsigned)page_count);
     if((count > 0) && (s_chan_selected >= 0) && (s_chan_selected < count))
     {
         s_wifi_selected_channel = entries[s_chan_selected].channel;
@@ -442,34 +595,12 @@ static void menu_scanner_render_channels_wifi_(void)
             break;
         }
 
-        const uint8_t channel = entries[idx].channel;
-        const uint32_t c = entries[idx].count;
-        const uint8_t pct = entries[idx].pct;
-
-        char line[22];
-        char tmp[64];
-        (void)snprintf(tmp, sizeof(tmp), "%3u:%5lu %3u%%", (unsigned)channel, (unsigned long)c, (unsigned)pct);
-        (void)snprintf(line, sizeof(line), "%.21s", tmp);
-
         const int16_t y = (int16_t)(LIST_Y0 + row * ROW_STEP);
-        poom_arduboy_set_cursor(2, y);
-        (void)poom_arduboy_print(line);
-
-        menu_scanner_draw_pct_bar_(BAR_X, (int16_t)(y + 1), BAR_W, BAR_H, pct);
-
-        if(idx == s_chan_selected)
-        {
-            poom_arduboy_fill_rect(0, (int16_t)(y - 1), ARDUBOY_WIDTH, ROW_HILITE_H, INVERT);
-        }
+        menu_scanner_draw_channel_row_(&entries[idx], y, idx == s_chan_selected);
     }
 
-    poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(F("A:AIR"));
-    poom_arduboy_set_cursor(42, 56);
-    (void)poom_arduboy_print(F("L/R:PG"));
-    poom_arduboy_set_cursor(84, 56);
-    (void)poom_arduboy_print(F("B:BACK"));
-
+    poom_ui_scrollbar_draw((size_t)s_chan_scroll, VISIBLE_ROWS, (size_t)count);
+    menu_scanner_finish_("SCAN WIFI", header, "MOVE", "DETAIL", "PG", "BACK");
     poom_arduboy_display();
 }
 
@@ -481,6 +612,7 @@ static void menu_scanner_render_channels_wifi_(void)
 static void menu_scanner_render_channels_ieee_(void)
 {
     poom_scanner_core_ieee802154_stats_t st;
+    (void)memset(&st, 0, sizeof(st));
     (void)poom_scanner_core_get_ieee802154_stats(&st);
 
     uint32_t total = 0U;
@@ -492,6 +624,8 @@ static void menu_scanner_render_channels_ieee_(void)
         entries[i].channel = (uint8_t)(st.channel_min + (uint8_t)i);
         entries[i].count = st.packet_count[i];
         entries[i].pct = 0U;
+        entries[i].rssi_avg_dbm = st.rssi_avg_dbm[i];
+        entries[i].rssi_max_dbm = st.rssi_max_dbm[i];
         total += entries[i].count;
     }
     for(int i = 0; i < count; i++)
@@ -499,12 +633,32 @@ static void menu_scanner_render_channels_ieee_(void)
         entries[i].pct = (total > 0U) ? (uint8_t)(((uint64_t)entries[i].count * 100ULL) / (uint64_t)total) : 0U;
     }
     menu_scanner_sort_entries_desc_(entries, count);
+    s_channel_order_count = count;
+    if(s_channel_order != NULL)
+    {
+        for(int i = 0; i < count; i++)
+        {
+            s_channel_order[i] = entries[i].channel;
+        }
+    }
 
-    (void)snprintf(s_status, sizeof(s_status), "T%lu", (unsigned long)total);
+    const int selected_index = menu_scanner_find_channel_(entries, count, s_ieee_selected_channel);
+    s_chan_selected = (selected_index >= 0) ? selected_index : 0;
     menu_scanner_draw_frame_("SCAN 15.4");
 
+    const int pages = (count > 0) ? ((count + VISIBLE_ROWS - 1) / VISIBLE_ROWS) : 1;
     menu_scanner_channels_adjust_scroll_(count);
-
+    char total_text[8];
+    char header[18];
+    const uint8_t page = (uint8_t)((s_chan_selected / VISIBLE_ROWS) + 1);
+    const uint8_t page_count = (uint8_t)pages;
+    menu_scanner_format_count_(total_text, sizeof(total_text), total);
+    (void)snprintf(header,
+                   sizeof(header),
+                   "T%s P%u/%u",
+                   total_text,
+                   (unsigned)page,
+                   (unsigned)page_count);
     for(int row = 0; row < VISIBLE_ROWS; row++)
     {
         const int idx = s_chan_scroll + row;
@@ -513,43 +667,27 @@ static void menu_scanner_render_channels_ieee_(void)
             break;
         }
 
-        const uint8_t channel = entries[idx].channel;
-        const uint32_t c = entries[idx].count;
-        const uint8_t pct = entries[idx].pct;
-
-        char line[22];
-        char tmp[64];
-        (void)snprintf(tmp, sizeof(tmp), "%2u:%5lu %3u%%", (unsigned)channel, (unsigned long)c, (unsigned)pct);
-        (void)snprintf(line, sizeof(line), "%.21s", tmp);
-
         const int16_t y = (int16_t)(LIST_Y0 + row * ROW_STEP);
-        poom_arduboy_set_cursor(2, y);
-        (void)poom_arduboy_print(line);
-
-        menu_scanner_draw_pct_bar_(BAR_X, (int16_t)(y + 1), BAR_W, BAR_H, pct);
-
-        if(idx == s_chan_selected)
-        {
-            poom_arduboy_fill_rect(0, (int16_t)(y - 1), ARDUBOY_WIDTH, ROW_HILITE_H, INVERT);
-        }
+        menu_scanner_draw_channel_row_(&entries[idx], y, idx == s_chan_selected);
     }
 
-    poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(F("A:RST"));
-    poom_arduboy_set_cursor(42, 56);
-    (void)poom_arduboy_print(F("L/R:PG"));
-    poom_arduboy_set_cursor(84, 56);
-    (void)poom_arduboy_print(F("B:BACK"));
-
+    poom_ui_scrollbar_draw((size_t)s_chan_scroll, VISIBLE_ROWS, (size_t)count);
+    menu_scanner_finish_("SCAN 15.4", header, "MOVE", "RESET", "PG", "BACK");
     poom_arduboy_display();
 }
 
 static void menu_scanner_render_wifi_air_(void)
 {
-    char line[22];
+    char left[20];
+    char right[20];
     uint32_t frames_per_second = 0U;
     uint32_t deauth_per_second = 0U;
     uint8_t retry_percent = 0U;
+    uint8_t data_percent = 0U;
+    uint8_t management_percent = 0U;
+    uint8_t control_percent = 0U;
+    uint32_t rts_per_second = 0U;
+    uint32_t cts_per_second = 0U;
 
     menu_scanner_update_wifi_air_();
     if(s_wifi_air_has_sample)
@@ -560,87 +698,82 @@ static void menu_scanner_render_wifi_air_(void)
                                                s_wifi_air_stats->window_ms);
         retry_percent = menu_scanner_percent_(s_wifi_air_stats->retry_frames,
                                               s_wifi_air_stats->retry_eligible_frames);
+        data_percent = menu_scanner_percent_(s_wifi_air_stats->data_frames,
+                                             s_wifi_air_stats->total_frames);
+        management_percent = menu_scanner_percent_(s_wifi_air_stats->management_frames,
+                                                   s_wifi_air_stats->total_frames);
+        control_percent = menu_scanner_percent_(s_wifi_air_stats->control_frames,
+                                                s_wifi_air_stats->total_frames);
+        rts_per_second = menu_scanner_rate_(s_wifi_air_stats->rts_frames,
+                                            s_wifi_air_stats->window_ms);
+        cts_per_second = menu_scanner_rate_(s_wifi_air_stats->cts_frames,
+                                            s_wifi_air_stats->window_ms);
     }
 
-    menu_scanner_draw_frame_("WIFI AIR");
-    poom_arduboy_set_cursor(4, 14);
-    (void)snprintf(line,
-                   sizeof(line),
-                   "CH %u   %s",
-                   (unsigned)s_wifi_selected_channel,
-                   (s_wifi_selected_channel <= 14U) ? "2.4 GHz" : "5 GHz");
-    (void)poom_arduboy_print(line);
+    menu_scanner_draw_frame_("CHANNEL DETAIL");
+    poom_ui_tabs_draw(s_wifi_air_tabs, 2U, s_wifi_air_page, 12);
 
-    poom_arduboy_set_cursor(4, 22);
-    if(s_wifi_air_has_sample)
+    if(s_wifi_air_page == 0U)
     {
-        (void)snprintf(line, sizeof(line), "FRAMES %lu/s",
+        (void)snprintf(left, sizeof(left), "CH %u",
+                       (unsigned)s_wifi_selected_channel);
+        (void)snprintf(right, sizeof(right), "%s",
+                       (s_wifi_selected_channel <= 14U) ? "2.4 GHz" : "5 GHz");
+        poom_arduboy_draw_tiny_text(4, 20, left, WHITE);
+        poom_arduboy_draw_tiny_text(70, 20, right, WHITE);
+
+        (void)snprintf(left, sizeof(left), "RX %lu/s",
                        (unsigned long)frames_per_second);
+        (void)snprintf(right, sizeof(right), "RETRY %u%%",
+                       (unsigned)retry_percent);
+        poom_arduboy_draw_tiny_text(4, 29, left, WHITE);
+        poom_arduboy_draw_tiny_text(70, 29, right, WHITE);
+
+        (void)snprintf(left, sizeof(left), "DEAUTH %lu/s",
+                       (unsigned long)deauth_per_second);
+        (void)snprintf(right, sizeof(right), "TOTAL %lu",
+                       (unsigned long)(s_wifi_air_has_sample
+                                           ? s_wifi_air_stats->total_frames
+                                           : 0U));
+        poom_arduboy_draw_tiny_text(4, 38, left, WHITE);
+        poom_arduboy_draw_tiny_text(70, 38, right, WHITE);
+
+        (void)snprintf(left, sizeof(left), "RETRY FR %lu",
+                       (unsigned long)(s_wifi_air_has_sample
+                                           ? s_wifi_air_stats->retry_frames
+                                           : 0U));
+        (void)snprintf(right, sizeof(right), "WINDOW %lums",
+                       (unsigned long)(s_wifi_air_has_sample
+                                           ? s_wifi_air_stats->window_ms
+                                           : 0U));
+        poom_arduboy_draw_tiny_text(4, 47, left, WHITE);
+        poom_arduboy_draw_tiny_text(70, 47, right, WHITE);
     }
     else
     {
-        (void)snprintf(line, sizeof(line), "FRAMES ---/s");
+        (void)snprintf(left, sizeof(left), "DATA %u%%",
+                       (unsigned)data_percent);
+        (void)snprintf(right, sizeof(right), "MGMT %u%%",
+                       (unsigned)management_percent);
+        poom_arduboy_draw_tiny_text(4, 20, left, WHITE);
+        poom_arduboy_draw_tiny_text(70, 20, right, WHITE);
+
+        (void)snprintf(left, sizeof(left), "CTRL %u%%",
+                       (unsigned)control_percent);
+        (void)snprintf(right, sizeof(right), "RTS %lu/s",
+                       (unsigned long)rts_per_second);
+        poom_arduboy_draw_tiny_text(4, 29, left, WHITE);
+        poom_arduboy_draw_tiny_text(70, 29, right, WHITE);
+
+        (void)snprintf(left, sizeof(left), "CTS %lu/s",
+                       (unsigned long)cts_per_second);
+        (void)snprintf(right, sizeof(right), "CH %u",
+                       (unsigned)s_wifi_selected_channel);
+        poom_arduboy_draw_tiny_text(4, 38, left, WHITE);
+        poom_arduboy_draw_tiny_text(70, 38, right, WHITE);
     }
-    (void)poom_arduboy_print(line);
 
-    poom_arduboy_set_cursor(4, 30);
-    (void)snprintf(line, sizeof(line), "RETRY %u%%", (unsigned)retry_percent);
-    (void)poom_arduboy_print(line);
-
-    poom_arduboy_set_cursor(4, 38);
-    (void)snprintf(line, sizeof(line), "DEAUTH %lu/s",
-                   (unsigned long)deauth_per_second);
-    (void)poom_arduboy_print(line);
-
-    poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(F("A:MIX"));
-    poom_arduboy_set_cursor(84, 56);
-    (void)poom_arduboy_print(F("B:BACK"));
-    poom_arduboy_display();
-}
-
-static void menu_scanner_render_frame_mix_(void)
-{
-    char line[22];
-    uint8_t data_percent;
-    uint8_t management_percent;
-    uint8_t control_percent;
-    uint32_t rts_per_second;
-    uint32_t cts_per_second;
-
-    menu_scanner_update_wifi_air_();
-    data_percent = menu_scanner_percent_(s_wifi_air_stats->data_frames,
-                                        s_wifi_air_stats->total_frames);
-    management_percent = menu_scanner_percent_(s_wifi_air_stats->management_frames,
-                                              s_wifi_air_stats->total_frames);
-    control_percent = menu_scanner_percent_(s_wifi_air_stats->control_frames,
-                                           s_wifi_air_stats->total_frames);
-    rts_per_second = menu_scanner_rate_(s_wifi_air_stats->rts_frames,
-                                        s_wifi_air_stats->window_ms);
-    cts_per_second = menu_scanner_rate_(s_wifi_air_stats->cts_frames,
-                                        s_wifi_air_stats->window_ms);
-
-    menu_scanner_draw_frame_("FRAME MIX");
-    poom_arduboy_set_cursor(4, 14);
-    (void)snprintf(line, sizeof(line), "DATA       %u%%", (unsigned)data_percent);
-    (void)poom_arduboy_print(line);
-    poom_arduboy_set_cursor(4, 22);
-    (void)snprintf(line, sizeof(line), "MGMT       %u%%", (unsigned)management_percent);
-    (void)poom_arduboy_print(line);
-    poom_arduboy_set_cursor(4, 30);
-    (void)snprintf(line, sizeof(line), "CTRL       %u%%", (unsigned)control_percent);
-    (void)poom_arduboy_print(line);
-    poom_arduboy_set_cursor(4, 38);
-    (void)snprintf(line, sizeof(line), "RTS        %lu/s",
-                   (unsigned long)rts_per_second);
-    (void)poom_arduboy_print(line);
-    poom_arduboy_set_cursor(4, 46);
-    (void)snprintf(line, sizeof(line), "CTS        %lu/s",
-                   (unsigned long)cts_per_second);
-    (void)poom_arduboy_print(line);
-
-    poom_arduboy_set_cursor(84, 56);
-    (void)poom_arduboy_print(F("B:BACK"));
+    menu_scanner_finish_("CHANNEL DETAIL", NULL, "<TAB", NULL, NULL, "BACK");
     poom_arduboy_display();
 }
 
@@ -670,10 +803,6 @@ static void menu_scanner_render_(void)
     {
         menu_scanner_render_wifi_air_();
     }
-    else
-    {
-        menu_scanner_render_frame_mix_();
-    }
 }
 
 /**
@@ -684,11 +813,17 @@ static void menu_scanner_render_(void)
 static void menu_scanner_exit_(void)
 {
     TaskHandle_t current_task = xTaskGetCurrentTaskHandle();
+    QueueHandle_t button_queue = NULL;
 
+    portENTER_CRITICAL(&s_scanner_input_lock);
     s_scanner_active = false;
+    button_queue = s_scanner_btn_q;
+    s_scanner_btn_q = NULL;
+    portEXIT_CRITICAL(&s_scanner_input_lock);
 
     (void)poom_scanner_core_stop();
     menu_scanner_wifi_air_free_();
+    menu_scanner_channel_order_free_();
 
     if(s_scanner_ui_task != NULL)
     {
@@ -704,11 +839,9 @@ static void menu_scanner_exit_(void)
         }
     }
 
-    if(s_scanner_btn_q != NULL)
+    if(button_queue != NULL)
     {
-        QueueHandle_t q = s_scanner_btn_q;
-        s_scanner_btn_q = NULL;
-        vQueueDelete(q);
+        vQueueDelete(button_queue);
     }
 
     if(s_scanner_buttons_subscribed)
@@ -808,6 +941,7 @@ static void menu_scanner_handle_channels_button_(uint8_t button)
                 (void)memset(s_wifi_air_stats, 0, sizeof(*s_wifi_air_stats));
                 s_wifi_air_has_sample = false;
                 s_wifi_air_window_tick = xTaskGetTickCount();
+                s_wifi_air_page = 0U;
                 s_state = MENU_SCANNER_STATE_WIFI_AIR;
             }
             else
@@ -843,13 +977,19 @@ static void menu_scanner_handle_channels_button_(uint8_t button)
         (void)snprintf(s_status, sizeof(s_status), "READY");
         s_state = MENU_SCANNER_STATE_SELECT;
     }
+
+    if((button == BTN_UP) || (button == BTN_DOWN) ||
+       (button == BTN_LEFT) || (button == BTN_RIGHT))
+    {
+        menu_scanner_commit_selected_channel_();
+    }
 }
 
 static void menu_scanner_handle_wifi_air_button_(uint8_t button)
 {
-    if(button == BTN_A)
+    if(button == BTN_LEFT || button == BTN_RIGHT)
     {
-        s_state = MENU_SCANNER_STATE_FRAME_MIX;
+        s_wifi_air_page = (s_wifi_air_page == 0U) ? 1U : 0U;
     }
     else if(button == BTN_B)
     {
@@ -857,16 +997,9 @@ static void menu_scanner_handle_wifi_air_button_(uint8_t button)
         {
             s_wifi_air_has_sample = false;
             s_wifi_air_window_tick = 0U;
+            s_wifi_air_page = 0U;
             s_state = MENU_SCANNER_STATE_CHANNELS;
         }
-    }
-}
-
-static void menu_scanner_handle_frame_mix_button_(uint8_t button)
-{
-    if(button == BTN_B)
-    {
-        s_state = MENU_SCANNER_STATE_WIFI_AIR;
     }
 }
 
@@ -879,17 +1012,10 @@ static void menu_scanner_handle_frame_mix_button_(uint8_t button)
  */
 static void menu_scanner_button_cb_(const poom_sbus_msg_t* msg, void* user_ctx)
 {
+    QueueHandle_t button_queue = NULL;
     (void)user_ctx;
 
-    if(!s_scanner_active)
-    {
-        return;
-    }
     if(msg == NULL || msg->len < sizeof(button_event_msg_t))
-    {
-        return;
-    }
-    if(s_scanner_btn_q == NULL)
     {
         return;
     }
@@ -905,7 +1031,19 @@ static void menu_scanner_button_cb_(const poom_sbus_msg_t* msg, void* user_ctx)
         .button = ev.button,
         .event = ev.event,
     };
-    (void)xQueueSend(s_scanner_btn_q, &qmsg, 0);
+
+    /* Keep the queue alive while sending. The exit path clears this handle
+     * under the same lock before deleting the queue. */
+    portENTER_CRITICAL(&s_scanner_input_lock);
+    if(s_scanner_active)
+    {
+        button_queue = s_scanner_btn_q;
+        if(button_queue != NULL)
+        {
+            (void)xQueueSend(button_queue, &qmsg, 0);
+        }
+    }
+    portEXIT_CRITICAL(&s_scanner_input_lock);
 }
 
 /**
@@ -935,10 +1073,6 @@ static void menu_scanner_ui_task_(void* arg)
             {
                 menu_scanner_handle_wifi_air_button_(msg.button);
             }
-            else
-            {
-                menu_scanner_handle_frame_mix_button_(msg.button);
-            }
         }
 
         if(s_scanner_active)
@@ -953,20 +1087,36 @@ static void menu_scanner_ui_task_(void* arg)
 
 void menu_scanner_core_show(void)
 {
+    portENTER_CRITICAL(&s_scanner_input_lock);
     s_scanner_active = true;
+    portEXIT_CRITICAL(&s_scanner_input_lock);
     s_state = MENU_SCANNER_STATE_SELECT;
     s_selected = 0U;
     s_wifi_selected_channel = 1U;
+    s_ieee_selected_channel = POOM_SCANNER_CORE_IEEE802154_CH_MIN;
+    s_channel_order_count = 0;
     s_wifi_air_window_tick = 0U;
     s_wifi_air_has_sample = false;
     (void)snprintf(s_status, sizeof(s_status), "READY");
 
     (void)poom_scanner_core_stop();
     menu_scanner_wifi_air_free_();
+    if(!menu_scanner_channel_order_alloc_())
+    {
+        (void)snprintf(s_status, sizeof(s_status), "NO MEMORY");
+        menu_scanner_exit_();
+        return;
+    }
 
     if(s_scanner_btn_q == NULL)
     {
         s_scanner_btn_q = xQueueCreate(8, sizeof(menu_scanner_button_msg_t));
+        if(s_scanner_btn_q == NULL)
+        {
+            (void)snprintf(s_status, sizeof(s_status), "NO QUEUE");
+            menu_scanner_exit_();
+            return;
+        }
     }
 
     if(!s_scanner_buttons_subscribed)
@@ -977,12 +1127,8 @@ void menu_scanner_core_show(void)
         }
         else
         {
-            s_scanner_active = false;
             (void)snprintf(s_status, sizeof(s_status), "BTN SUB ERR");
-            menu_scanner_render_select_();
-
-            const uint8_t token = 1;
-            (void)poom_sbus_publish(POOM_MENU_RESUME_TOPIC, &token, sizeof(token), 0);
+            menu_scanner_exit_();
             return;
         }
     }
@@ -991,6 +1137,16 @@ void menu_scanner_core_show(void)
 
     if(s_scanner_ui_task == NULL)
     {
-        (void)xTaskCreate(menu_scanner_ui_task_, "menu_scan_core", MENU_SCANNER_STACK, NULL, MENU_SCANNER_PRIO, &s_scanner_ui_task);
+        if(xTaskCreate(menu_scanner_ui_task_,
+                       "menu_scan_core",
+                       MENU_SCANNER_STACK,
+                       NULL,
+                       MENU_SCANNER_PRIO,
+                       &s_scanner_ui_task) != pdPASS)
+        {
+            s_scanner_ui_task = NULL;
+            (void)snprintf(s_status, sizeof(s_status), "NO TASK");
+            menu_scanner_exit_();
+        }
     }
 }

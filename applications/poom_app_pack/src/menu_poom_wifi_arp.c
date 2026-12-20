@@ -20,6 +20,7 @@
 #include "poom_wifi_arp.h"
 #include "poom_wifi_ctrl.h"
 #include "poom_sbus.h"
+#include "poom_ui_menu.h"
 
 #define POOM_MENU_RESUME_TOPIC "poom/menu/resume"
 
@@ -33,7 +34,6 @@
 #define MENU_POOM_WIFI_ARP_SSID_MAX_LEN (32U)
 #define MENU_POOM_WIFI_ARP_PASS_MAX_LEN (63U)
 #define MENU_POOM_WIFI_ARP_TEXT_VIEW_CHARS (16U)
-#define MENU_POOM_WIFI_ARP_VISIBLE_LINES (4U)
 
 #ifndef BTN_A
 #define BTN_A (0U)
@@ -85,6 +85,8 @@ typedef struct
 typedef enum
 {
     MENU_POOM_WIFI_ARP_STATE_MAIN = 0,
+    MENU_POOM_WIFI_ARP_STATE_CONFIG,
+    MENU_POOM_WIFI_ARP_STATE_START_SELECT,
     MENU_POOM_WIFI_ARP_STATE_EDIT_SSID,
     MENU_POOM_WIFI_ARP_STATE_EDIT_PASS,
     MENU_POOM_WIFI_ARP_STATE_EDIT_PORT,
@@ -118,14 +120,25 @@ typedef enum
 
 typedef enum
 {
-    MENU_POOM_WIFI_ARP_ITEM_SSID = 0,
-    MENU_POOM_WIFI_ARP_ITEM_PASS,
-    MENU_POOM_WIFI_ARP_ITEM_SCAN,
-    MENU_POOM_WIFI_ARP_ITEM_PING,
-    MENU_POOM_WIFI_ARP_ITEM_FIND_PORT,
-    MENU_POOM_WIFI_ARP_ITEM_BACK,
+    MENU_POOM_WIFI_ARP_ITEM_START = 0,
+    MENU_POOM_WIFI_ARP_ITEM_CONFIG,
     MENU_POOM_WIFI_ARP_ITEM_COUNT,
 } menu_poom_wifi_arp_item_t;
+
+typedef enum
+{
+    MENU_POOM_WIFI_ARP_CONFIG_SSID = 0,
+    MENU_POOM_WIFI_ARP_CONFIG_PASS,
+    MENU_POOM_WIFI_ARP_CONFIG_PORT,
+    MENU_POOM_WIFI_ARP_CONFIG_COUNT,
+} menu_poom_wifi_arp_config_item_t;
+
+typedef enum
+{
+    MENU_POOM_WIFI_ARP_START_ARP = 0,
+    MENU_POOM_WIFI_ARP_START_PING,
+    MENU_POOM_WIFI_ARP_START_COUNT,
+} menu_poom_wifi_arp_start_item_t;
 
 static bool s_menu_poom_wifi_arp_active = false;
 static bool s_menu_poom_wifi_arp_buttons_subscribed = false;
@@ -136,8 +149,9 @@ static TaskHandle_t s_menu_poom_wifi_arp_host_scan_task = NULL;
 static char s_menu_poom_wifi_arp_sbus_user[] = "menu_poom_wifi_arp";
 static menu_poom_wifi_arp_state_t s_menu_poom_wifi_arp_state = MENU_POOM_WIFI_ARP_STATE_MAIN;
 
-static menu_poom_wifi_arp_item_t s_menu_poom_wifi_arp_selected = MENU_POOM_WIFI_ARP_ITEM_SSID;
-static uint16_t s_menu_poom_wifi_arp_window_start = 0U;
+static menu_poom_wifi_arp_item_t s_menu_poom_wifi_arp_selected = MENU_POOM_WIFI_ARP_ITEM_START;
+static uint8_t s_menu_poom_wifi_arp_config_selected = MENU_POOM_WIFI_ARP_CONFIG_SSID;
+static uint8_t s_menu_poom_wifi_arp_start_selected = MENU_POOM_WIFI_ARP_START_ARP;
 
 static char s_menu_poom_wifi_arp_cached_ssid[MENU_POOM_WIFI_ARP_SSID_MAX_LEN + 1U] = {0};
 static size_t s_menu_poom_wifi_arp_cached_pass_len = 0U;
@@ -202,8 +216,40 @@ static poom_wifi_arp_progress_t s_net_progress;
 static esp_err_t s_net_error;
 static uint16_t s_tcp_page = 1U;
 static uint8_t s_find_choice;
-static const char *const s_tcp_presets[] = {"CUSTOM PORT", "TELNET TCP 23", "SMTP TCP 25", "DNS TCP 53", "HTTP TCP 80", "HTTPS TCP 443", "RDP TCP 3389"};
+static const char *const s_tcp_preset_names[] = {"CUSTOM", "TELNET", "SMTP", "DNS", "HTTP", "HTTPS", "RDP"};
 static const uint16_t s_tcp_preset_ports[] = {0,23,25,53,80,443,3389};
+static const char *const s_host_detail_tabs[] = {"HOST", "TCP", "UDP", "SSH"};
+static const char *const s_main_items[] = {"START", "CONFIG"};
+static const char *const s_start_items[] = {"ARP DISCOVERY", "PING DISCOVERY"};
+
+static void menu_poom_wifi_arp_begin_frame_(void)
+{
+    poom_arduboy_clear();
+    poom_arduboy_set_text_size(1);
+}
+
+static void menu_poom_wifi_arp_finish_frame_(const char *title,
+                                             const char *right,
+                                             const char *control_ud,
+                                             const char *control_a,
+                                             const char *control_r,
+                                             const char *control_b,
+                                             uint8_t page,
+                                             uint8_t pages)
+{
+    poom_ui_frame_t frame;
+    poom_ui_frame_init(&frame);
+    poom_ui_frame_header(&frame, title);
+    frame.right = right;
+    if(pages > 1U)
+    {
+        poom_ui_frame_page(&frame, page, pages);
+    }
+    poom_ui_frame_controls_ex(&frame, control_ud, control_a, control_r,
+                             control_b);
+    poom_ui_frame_finish(&frame);
+    poom_arduboy_display();
+}
 
 static bool menu_net_cancelled_(void *user)
 {
@@ -590,25 +636,6 @@ static void menu_poom_wifi_arp_load_cached_values_(void)
 }
 
 /**
- * @brief Adjusts the internal selection or scroll state.
- *
- * @return void
- */
-static void menu_poom_wifi_arp_adjust_window_(void)
-{
-    if((uint16_t)s_menu_poom_wifi_arp_selected < s_menu_poom_wifi_arp_window_start)
-    {
-        s_menu_poom_wifi_arp_window_start = (uint16_t)s_menu_poom_wifi_arp_selected;
-    }
-    else if(((uint16_t)s_menu_poom_wifi_arp_selected) >=
-            (uint16_t)(s_menu_poom_wifi_arp_window_start + MENU_POOM_WIFI_ARP_VISIBLE_LINES))
-    {
-        s_menu_poom_wifi_arp_window_start =
-            (uint16_t)((uint16_t)s_menu_poom_wifi_arp_selected - MENU_POOM_WIFI_ARP_VISIBLE_LINES + 1U);
-    }
-}
-
-/**
  * @brief Draws the current menu state.
  *
  * @param[in] right_text Parameter passed to the helper.
@@ -636,27 +663,24 @@ static void menu_poom_wifi_arp_draw_title_(const char* right_text)
  */
 static void menu_poom_wifi_arp_draw_scan_wait_(const char* msg)
 {
-    poom_arduboy_clear();
-    poom_arduboy_set_text_size(1);
-
-    poom_arduboy_set_cursor(26, 2);
-    (void)poom_arduboy_print(F("NET SCAN"));
-    poom_arduboy_fill_rect(0, 0, ARDUBOY_WIDTH, 11, INVERT);
-
-    poom_arduboy_set_cursor(10, 28);
+    menu_poom_wifi_arp_begin_frame_();
+    poom_arduboy_set_cursor(4, 20);
     (void)poom_arduboy_print((msg != NULL) ? msg : "Working...");
 
     if (s_menu_poom_wifi_arp_wifi_last_line[0] != '\0')
     {
-        poom_arduboy_set_cursor(10, 38);
+        poom_arduboy_set_cursor(4, 31);
         const bool limited = s_ping_discovery && s_menu_poom_wifi_arp_state == MENU_POOM_WIFI_ARP_STATE_SCAN_WAIT && s_net_progress.scope_limited;
         (void)poom_arduboy_print(limited ? "Local /24 only" : s_menu_poom_wifi_arp_wifi_last_line);
     }
-
-    poom_arduboy_set_cursor(72, 56);
-    (void)poom_arduboy_print(F("B:EXIT"));
-
-    poom_arduboy_display();
+    menu_poom_wifi_arp_finish_frame_("SCAN NET",
+                                     NULL,
+                                     NULL,
+                                     NULL,
+                                     NULL,
+                                     "STOP",
+                                     0U,
+                                     1U);
 }
 
 /**
@@ -707,20 +731,11 @@ static void menu_poom_wifi_arp_draw_scan_list_(void)
         s_menu_poom_wifi_arp_scan_scroll = max_scroll;
     }
 
-    poom_arduboy_clear();
-    poom_arduboy_set_text_size(1);
-
-    poom_arduboy_set_cursor(26, 2);
-    (void)poom_arduboy_print(F("NET SCAN"));
-    (void)snprintf(count_buf, sizeof(count_buf), "%u", (unsigned)s_menu_poom_wifi_arp_scan_count);
-    poom_arduboy_set_cursor(110, 2);
-    (void)poom_arduboy_print(count_buf);
-    poom_arduboy_fill_rect(0, 0, ARDUBOY_WIDTH, 11, INVERT);
-
-    poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(F("A:SVC >:TCP"));
-    poom_arduboy_set_cursor(72, 56);
-    (void)poom_arduboy_print(F("B:EXIT"));
+    menu_poom_wifi_arp_begin_frame_();
+    (void)snprintf(count_buf,
+                   sizeof(count_buf),
+                   "N%u",
+                   (unsigned)s_menu_poom_wifi_arp_scan_count);
 
     for (int row = 0; row < MENU_POOM_WIFI_ARP_SCAN_VISIBLE_ROWS; row++)
     {
@@ -733,11 +748,24 @@ static void menu_poom_wifi_arp_draw_scan_list_(void)
         const int16_t y = (int16_t)(MENU_POOM_WIFI_ARP_SCAN_LIST_Y0 + row * MENU_POOM_WIFI_ARP_SCAN_ROW_STEP);
         const poom_wifi_arp_scan_host_t *host = &s_menu_poom_wifi_arp_scan_hosts[idx];
 
-        char ip_line[18];
-        (void)snprintf(ip_line, sizeof(ip_line), "%.15s", host->ip);
-
-        poom_arduboy_set_cursor(2, y);
-        (void)poom_arduboy_print(ip_line);
+        char rtt_line[16];
+        if(host->ping_rtt_ms == 0U)
+        {
+            (void)snprintf(rtt_line, sizeof(rtt_line), "RTT --");
+        }
+        else
+        {
+            (void)snprintf(rtt_line,
+                           sizeof(rtt_line),
+                           "RTT %lu",
+                           (unsigned long)host->ping_rtt_ms);
+        }
+        poom_arduboy_draw_tiny_text(2, (int16_t)(y + 1), host->ip, WHITE);
+        poom_arduboy_draw_tiny_text(
+            (int16_t)(119 - poom_arduboy_tiny_text_width(rtt_line)),
+            (int16_t)(y + 1),
+            rtt_line,
+            WHITE);
 
         if (idx == s_menu_poom_wifi_arp_scan_selected)
         {
@@ -745,7 +773,17 @@ static void menu_poom_wifi_arp_draw_scan_list_(void)
         }
     }
 
-    poom_arduboy_display();
+    poom_ui_scrollbar_draw((size_t)s_menu_poom_wifi_arp_scan_scroll,
+                           MENU_POOM_WIFI_ARP_SCAN_VISIBLE_ROWS,
+                           s_menu_poom_wifi_arp_scan_count);
+    menu_poom_wifi_arp_finish_frame_("HOSTS",
+                                     count_buf,
+                                     "MOVE",
+                                     "DETAIL",
+                                     "TCP",
+                                     "BACK",
+                                     0U,
+                                     1U);
 }
 
 /**
@@ -758,17 +796,10 @@ static void menu_poom_wifi_arp_draw_port_sweep_wait_(void)
     char line_1[22];
     char line_2[22];
 
-    poom_arduboy_clear();
-    poom_arduboy_set_text_size(1);
-
-    poom_arduboy_set_cursor(18, 2);
-    (void)poom_arduboy_print(F("FIND"));
-    poom_arduboy_set_cursor(52, 2);
-    (void)poom_arduboy_print(menu_poom_wifi_arp_find_mode_str_(s_menu_poom_wifi_arp_find_mode));
-    poom_arduboy_fill_rect(0, 0, ARDUBOY_WIDTH, 11, INVERT);
+    menu_poom_wifi_arp_begin_frame_();
 
     (void)snprintf(line_1, sizeof(line_1), "Port:%u", (unsigned)s_menu_poom_wifi_arp_target_port);
-    poom_arduboy_set_cursor(10, 24);
+    poom_arduboy_set_cursor(4, 20);
     (void)poom_arduboy_print(line_1);
 
     if (s_menu_poom_wifi_arp_port_total > 0U)
@@ -784,19 +815,22 @@ static void menu_poom_wifi_arp_draw_port_sweep_wait_(void)
     {
         (void)snprintf(line_2, sizeof(line_2), "Starting...");
     }
-    poom_arduboy_set_cursor(10, 34);
+    poom_arduboy_set_cursor(4, 31);
     (void)poom_arduboy_print(line_2);
 
     if (s_menu_poom_wifi_arp_wifi_last_line[0] != '\0')
     {
-        poom_arduboy_set_cursor(10, 44);
+        poom_arduboy_set_cursor(4, 42);
         (void)poom_arduboy_print(s_menu_poom_wifi_arp_wifi_last_line);
     }
-
-    poom_arduboy_set_cursor(72, 56);
-    (void)poom_arduboy_print(F("B:EXIT"));
-
-    poom_arduboy_display();
+    menu_poom_wifi_arp_finish_frame_("FIND PORT",
+                                     menu_poom_wifi_arp_find_mode_str_(s_menu_poom_wifi_arp_find_mode),
+                                     NULL,
+                                     NULL,
+                                     NULL,
+                                     "STOP",
+                                     0U,
+                                     1U);
 }
 
 /**
@@ -812,22 +846,17 @@ static void menu_poom_wifi_arp_draw_port_sweep_list_(void)
 
     if (s_menu_poom_wifi_arp_port_hit_count == 0U)
     {
-        poom_arduboy_clear();
-        poom_arduboy_set_text_size(1);
-
-        poom_arduboy_set_cursor(18, 2);
-        (void)poom_arduboy_print(F("FIND"));
-        poom_arduboy_set_cursor(54, 2);
-        (void)poom_arduboy_print(menu_poom_wifi_arp_find_mode_str_(s_menu_poom_wifi_arp_find_mode));
-        poom_arduboy_fill_rect(0, 0, ARDUBOY_WIDTH, 11, INVERT);
-
-        poom_arduboy_set_cursor(10, 30);
-        (void)poom_arduboy_print(F("No hits"));
-
-        poom_arduboy_set_cursor(72, 56);
-        (void)poom_arduboy_print(F("B:EXIT"));
-
-        poom_arduboy_display();
+        menu_poom_wifi_arp_begin_frame_();
+        poom_arduboy_set_cursor(4, 25);
+        (void)poom_arduboy_print(F("No matching hosts"));
+        menu_poom_wifi_arp_finish_frame_("FIND PORT",
+                                         menu_poom_wifi_arp_find_mode_str_(s_menu_poom_wifi_arp_find_mode),
+                                         NULL,
+                                         NULL,
+                                         NULL,
+                                         "BACK",
+                                         0U,
+                                         1U);
         return;
     }
 
@@ -863,39 +892,9 @@ static void menu_poom_wifi_arp_draw_port_sweep_list_(void)
         s_menu_poom_wifi_arp_port_scroll = max_scroll;
     }
 
-    poom_arduboy_clear();
-    poom_arduboy_set_text_size(1);
-
-    poom_arduboy_set_cursor(18, 2);
-    (void)poom_arduboy_print(F("FIND"));
-    poom_arduboy_set_cursor(54, 2);
-    (void)poom_arduboy_print(menu_poom_wifi_arp_find_mode_str_(s_menu_poom_wifi_arp_find_mode));
     (void)snprintf(port_buf, sizeof(port_buf), "%u", (unsigned)s_menu_poom_wifi_arp_target_port);
     (void)snprintf(count_buf, sizeof(count_buf), "%u", (unsigned)s_menu_poom_wifi_arp_port_hit_count);
-
-    const int16_t char_w = 6;
-    int16_t count_x = (int16_t)(ARDUBOY_WIDTH - (int16_t)(strlen(count_buf) * (size_t)char_w));
-    if (count_x < 0)
-    {
-        count_x = 0;
-    }
-
-    int16_t port_x = (int16_t)(count_x - char_w - (int16_t)(strlen(port_buf) * (size_t)char_w));
-    if (port_x < 78)
-    {
-        port_x = 78;
-    }
-
-    poom_arduboy_set_cursor(port_x, 2);
-    (void)poom_arduboy_print(port_buf);
-    poom_arduboy_set_cursor(count_x, 2);
-    (void)poom_arduboy_print(count_buf);
-    poom_arduboy_fill_rect(0, 0, ARDUBOY_WIDTH, 11, INVERT);
-
-    poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(F("A:SVC >:TCP"));
-    poom_arduboy_set_cursor(72, 56);
-    (void)poom_arduboy_print(F("B:EXIT"));
+    menu_poom_wifi_arp_begin_frame_();
 
     for (int row = 0; row < MENU_POOM_WIFI_ARP_SCAN_VISIBLE_ROWS; row++)
     {
@@ -912,11 +911,10 @@ static void menu_poom_wifi_arp_draw_port_sweep_list_(void)
             continue;
         }
 
-        char ip_line[18];
-        (void)snprintf(ip_line, sizeof(ip_line), "%.15s", host->ip);
-
-        poom_arduboy_set_cursor(2, y);
-        (void)poom_arduboy_print(ip_line);
+        char port_line[18];
+        (void)snprintf(port_line, sizeof(port_line), "%s %s", menu_poom_wifi_arp_find_mode_str_(s_menu_poom_wifi_arp_find_mode), port_buf);
+        poom_arduboy_draw_tiny_text(2, (int16_t)(y + 1), host->ip, WHITE);
+        poom_arduboy_draw_tiny_text(78, (int16_t)(y + 1), port_line, WHITE);
 
         if (idx == s_menu_poom_wifi_arp_port_selected)
         {
@@ -924,7 +922,18 @@ static void menu_poom_wifi_arp_draw_port_sweep_list_(void)
         }
     }
 
-    poom_arduboy_display();
+    (void)snprintf(count_buf, sizeof(count_buf), "N%u", (unsigned)s_menu_poom_wifi_arp_port_hit_count);
+    poom_ui_scrollbar_draw((size_t)s_menu_poom_wifi_arp_port_scroll,
+                           MENU_POOM_WIFI_ARP_SCAN_VISIBLE_ROWS,
+                           s_menu_poom_wifi_arp_port_hit_count);
+    menu_poom_wifi_arp_finish_frame_("FIND PORT",
+                                     count_buf,
+                                     "MOVE",
+                                     "DETAIL",
+                                     "TCP",
+                                     "BACK",
+                                     0U,
+                                     1U);
 }
 
 /**
@@ -934,43 +943,28 @@ static void menu_poom_wifi_arp_draw_port_sweep_list_(void)
  */
 static void menu_poom_wifi_arp_draw_host_scan_wait_(void)
 {
-    char ip_line[22];
-    char mac_line[22];
-
-    poom_arduboy_clear();
-    poom_arduboy_set_text_size(1);
-
-    poom_arduboy_set_cursor(20, 2);
-    (void)poom_arduboy_print(F("PORT SCAN"));
-    poom_arduboy_fill_rect(0, 0, ARDUBOY_WIDTH, 11, INVERT);
-
-    (void)snprintf(ip_line, sizeof(ip_line), "IP:%.15s", s_menu_poom_wifi_arp_host_scan_ip);
-    poom_arduboy_set_cursor(2, 18);
-    (void)poom_arduboy_print(ip_line);
-
+    char mac_line[24];
+    menu_poom_wifi_arp_begin_frame_();
     (void)snprintf(mac_line,
                    sizeof(mac_line),
-                   "MAC:%02X:%02X:%02X:%02X:%02X:%02X",
+                   "MAC %02X:%02X:%02X:%02X:%02X:%02X",
                    (unsigned)s_menu_poom_wifi_arp_host_scan_mac[0],
                    (unsigned)s_menu_poom_wifi_arp_host_scan_mac[1],
                    (unsigned)s_menu_poom_wifi_arp_host_scan_mac[2],
                    (unsigned)s_menu_poom_wifi_arp_host_scan_mac[3],
                    (unsigned)s_menu_poom_wifi_arp_host_scan_mac[4],
                    (unsigned)s_menu_poom_wifi_arp_host_scan_mac[5]);
-    poom_arduboy_set_cursor(2, 28);
-    (void)poom_arduboy_print(mac_line);
-
-    poom_arduboy_set_cursor(2, 42);
-    (void)poom_arduboy_print(F("Scanning..."));
-
-    if (s_menu_poom_wifi_arp_wifi_last_line[0] != '\0')
-    {
-        poom_arduboy_set_cursor(2, 52);
-        (void)poom_arduboy_print(s_menu_poom_wifi_arp_wifi_last_line);
-    }
-
-
-    poom_arduboy_display();
+    poom_arduboy_draw_tiny_text(2, 17, s_menu_poom_wifi_arp_host_scan_ip, WHITE);
+    poom_arduboy_draw_tiny_text(2, 27, mac_line, WHITE);
+    poom_arduboy_draw_tiny_text(2, 39, "CHECK TCP UDP SSH", WHITE);
+    menu_poom_wifi_arp_finish_frame_("HOST DETAIL",
+                                     NULL,
+                                     NULL,
+                                     NULL,
+                                     NULL,
+                                     "STOP",
+                                     0U,
+                                     1U);
 }
 
 /**
@@ -1013,104 +1007,110 @@ static void menu_poom_wifi_arp_append_port_(char *line, size_t line_size, uint16
  */
 static void menu_poom_wifi_arp_draw_host_scan_result_(void)
 {
-    char line_ip[22];
-    char line_open[22];
-    char line_ports_1[22] = {0};
-    char line_ports_2[22] = {0};
-    char ssh_line[22] = {0};
+    char line[24];
+    char banner_line[24];
+    char port_lines[4][22] = {{0}};
+    const poom_wifi_arp_port_probe_result_t *ports = NULL;
 
-    poom_arduboy_clear();
-    poom_arduboy_set_text_size(1);
+    menu_poom_wifi_arp_begin_frame_();
+    poom_ui_tabs_draw(s_host_detail_tabs, 4U, s_menu_poom_wifi_arp_host_scan_page, 12);
 
-    poom_arduboy_set_cursor(20, 2);
-    (void)poom_arduboy_print(F("PORT SCAN"));
-    poom_arduboy_fill_rect(0, 0, ARDUBOY_WIDTH, 11, INVERT);
-
-    (void)snprintf(line_ip, sizeof(line_ip), "IP:%.15s", s_menu_poom_wifi_arp_host_scan_ip);
-    poom_arduboy_set_cursor(2, 14);
-    (void)poom_arduboy_print(line_ip);
-
-    if (s_menu_poom_wifi_arp_host_scan_page == 0U)
+    if(s_menu_poom_wifi_arp_host_scan_page == 0U)
     {
-        (void)snprintf(line_open,
-                       sizeof(line_open),
-                       "Open TCP:%u",
+        (void)snprintf(line, sizeof(line), "IP %s", s_menu_poom_wifi_arp_host_scan_ip);
+        poom_arduboy_draw_tiny_text(2, 20, line, WHITE);
+        (void)snprintf(line,
+                       sizeof(line),
+                       "MAC %02X:%02X:%02X:%02X:%02X:%02X",
+                       (unsigned)s_menu_poom_wifi_arp_host_scan_mac[0],
+                       (unsigned)s_menu_poom_wifi_arp_host_scan_mac[1],
+                       (unsigned)s_menu_poom_wifi_arp_host_scan_mac[2],
+                       (unsigned)s_menu_poom_wifi_arp_host_scan_mac[3],
+                       (unsigned)s_menu_poom_wifi_arp_host_scan_mac[4],
+                       (unsigned)s_menu_poom_wifi_arp_host_scan_mac[5]);
+        poom_arduboy_draw_tiny_text(2, 29, line, WHITE);
+        (void)snprintf(line,
+                       sizeof(line),
+                       "TCP OPEN %u",
                        (unsigned)s_menu_poom_wifi_arp_host_scan_result.tcp.num_open_ports);
-    }
-    else
-    {
-        (void)snprintf(line_open,
-                       sizeof(line_open),
-                       "UDP RESP:%u",
+        poom_arduboy_draw_tiny_text(2, 38, line, WHITE);
+        (void)snprintf(line,
+                       sizeof(line),
+                       "UDP RESP %u",
                        (unsigned)s_menu_poom_wifi_arp_host_scan_result.udp.num_open_ports);
+        poom_arduboy_draw_tiny_text(70, 38, line, WHITE);
+        (void)snprintf(line,
+                       sizeof(line),
+                       "SSH %s",
+                       s_menu_poom_wifi_arp_host_scan_result.ssh_found ? "FOUND" : "NONE");
+        poom_arduboy_draw_tiny_text(2, 47, line, WHITE);
     }
-    poom_arduboy_set_cursor(2, 24);
-    (void)poom_arduboy_print(line_open);
-
-    if (s_menu_poom_wifi_arp_host_scan_page == 0U)
+    else if(s_menu_poom_wifi_arp_host_scan_page == 1U)
     {
-        for (size_t i = 0; i < s_menu_poom_wifi_arp_host_scan_result.tcp.num_open_ports; i++)
+        ports = &s_menu_poom_wifi_arp_host_scan_result.tcp;
+    }
+    else if(s_menu_poom_wifi_arp_host_scan_page == 2U)
+    {
+        ports = &s_menu_poom_wifi_arp_host_scan_result.udp;
+    }
+
+    if(ports != NULL)
+    {
+        (void)snprintf(line,
+                       sizeof(line),
+                       "%s %u",
+                       (s_menu_poom_wifi_arp_host_scan_page == 1U) ? "TCP OPEN" : "UDP RESP",
+                       (unsigned)ports->num_open_ports);
+        poom_arduboy_draw_tiny_text(2, 20, line, WHITE);
+        for(size_t i = 0U; i < ports->num_open_ports; ++i)
         {
-            if (line_ports_1[0] == '\0' || (strlen(line_ports_1) < 18U))
-            {
-                menu_poom_wifi_arp_append_port_(line_ports_1,
-                                               sizeof(line_ports_1),
-                                               s_menu_poom_wifi_arp_host_scan_result.tcp.open_ports[i]);
-            }
-            else
-            {
-                menu_poom_wifi_arp_append_port_(line_ports_2,
-                                               sizeof(line_ports_2),
-                                               s_menu_poom_wifi_arp_host_scan_result.tcp.open_ports[i]);
-            }
+            menu_poom_wifi_arp_append_port_(port_lines[i / 4U],
+                                            sizeof(port_lines[0]),
+                                            ports->open_ports[i]);
+        }
+        for(size_t row = 0U; row < 4U; ++row)
+        {
+            poom_arduboy_draw_tiny_text(2,
+                                        (int16_t)(29 + row * 8U),
+                                        port_lines[row][0] != '\0' ? port_lines[row] : "-",
+                                        WHITE);
         }
     }
-    else
+    else if(s_menu_poom_wifi_arp_host_scan_page == 3U)
     {
-        for (size_t i = 0; i < s_menu_poom_wifi_arp_host_scan_result.udp.num_open_ports; i++)
+        if(s_menu_poom_wifi_arp_host_scan_result.ssh_found)
         {
-            if (line_ports_1[0] == '\0' || (strlen(line_ports_1) < 18U))
-            {
-                menu_poom_wifi_arp_append_port_(line_ports_1,
-                                               sizeof(line_ports_1),
-                                               s_menu_poom_wifi_arp_host_scan_result.udp.open_ports[i]);
-            }
-            else
-            {
-                menu_poom_wifi_arp_append_port_(line_ports_2,
-                                               sizeof(line_ports_2),
-                                               s_menu_poom_wifi_arp_host_scan_result.udp.open_ports[i]);
-            }
+            (void)snprintf(line,
+                           sizeof(line),
+                           "SSH PORT %u",
+                           (unsigned)s_menu_poom_wifi_arp_host_scan_result.ssh_port);
+            poom_arduboy_draw_tiny_text(2, 20, line, WHITE);
+            (void)snprintf(banner_line,
+                           sizeof(banner_line),
+                           "%.*s",
+                           (int)(sizeof(banner_line) - 1U),
+                           s_menu_poom_wifi_arp_host_scan_result.ssh_banner[0] != '\0'
+                               ? s_menu_poom_wifi_arp_host_scan_result.ssh_banner
+                               : "BANNER NONE");
+            poom_arduboy_draw_tiny_text(2,
+                                        30,
+                                        banner_line,
+                                        WHITE);
+        }
+        else
+        {
+            poom_arduboy_draw_tiny_text(2, 20, "NO SSH BANNER", WHITE);
         }
     }
 
-    poom_arduboy_set_cursor(2, 36);
-    (void)poom_arduboy_print((line_ports_1[0] != '\0') ? line_ports_1 : "None");
-
-    if ((s_menu_poom_wifi_arp_host_scan_page != 0U) && s_menu_poom_wifi_arp_host_scan_result.ssh_found)
-    {
-        (void)snprintf(ssh_line,
-                       sizeof(ssh_line),
-                       "SSH:%u",
-                       (unsigned)s_menu_poom_wifi_arp_host_scan_result.ssh_port);
-    }
-
-    poom_arduboy_set_cursor(2, 46);
-    if ((ssh_line[0] != '\0') && (line_ports_2[0] == '\0'))
-    {
-        (void)poom_arduboy_print(ssh_line);
-    }
-    else
-    {
-        (void)poom_arduboy_print(line_ports_2);
-    }
-
-    poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(F("A:NEXT"));
-    poom_arduboy_set_cursor(72, 56);
-    (void)poom_arduboy_print(F("B:BACK"));
-
-    poom_arduboy_display();
+    menu_poom_wifi_arp_finish_frame_("HOST DETAIL",
+                                     NULL,
+                                     "<TAB",
+                                     "NEXT",
+                                     NULL,
+                                     "BACK",
+                                     0U,
+                                     1U);
 }
 
 /**
@@ -1121,87 +1121,102 @@ static void menu_poom_wifi_arp_draw_host_scan_result_(void)
  */
 static void menu_poom_wifi_arp_draw_main_(bool wifi_ready)
 {
-    char line_item[22];
-    char status_line[22];
-    uint16_t row;
-
     char right[12];
     (void)snprintf(right,
                    sizeof(right),
                    "%s",
                    wifi_ready ? "IP" : "NOIP");
 
-    poom_arduboy_clear();
-    poom_arduboy_set_text_size(1);
-    menu_poom_wifi_arp_draw_title_(right);
-
-    for(row = 0U; row < MENU_POOM_WIFI_ARP_VISIBLE_LINES; row++)
+    menu_poom_wifi_arp_begin_frame_();
+    const poom_ui_list_t list = {
+        .items = s_main_items,
+        .count = sizeof(s_main_items) / sizeof(s_main_items[0]),
+        .selected = (size_t)s_menu_poom_wifi_arp_selected,
+        .visible_rows = 3U,
+    };
+    poom_ui_list_draw(&list);
+    if(strcmp(s_menu_poom_wifi_arp_status, "A:Select  B:Exit") != 0)
     {
-        uint16_t index = (uint16_t)(s_menu_poom_wifi_arp_window_start + row);
+        poom_arduboy_draw_tiny_text(2, 49, s_menu_poom_wifi_arp_status, WHITE);
+    }
+    menu_poom_wifi_arp_finish_frame_("SCAN NET",
+                                     right,
+                                     "MOVE",
+                                     "SELECT",
+                                     NULL,
+                                     "EXIT",
+                                     0U,
+                                     1U);
+}
 
-        if(index >= (uint16_t)MENU_POOM_WIFI_ARP_ITEM_COUNT)
+static void menu_poom_wifi_arp_draw_config_(void)
+{
+    static const char *const labels[] = {"SSID", "PASSWORD", "PORT SCAN"};
+    char value[18];
+
+    menu_poom_wifi_arp_begin_frame_();
+    for(size_t row = 0U; row < MENU_POOM_WIFI_ARP_CONFIG_COUNT; ++row)
+    {
+        const int16_t y = (int16_t)(14 + row * 11U);
+        if(row == MENU_POOM_WIFI_ARP_CONFIG_SSID)
         {
-            break;
+            (void)snprintf(value,
+                           sizeof(value),
+                           "%.14s",
+                           s_menu_poom_wifi_arp_cached_ssid[0] != '\0' ? s_menu_poom_wifi_arp_cached_ssid : "<NOT SET>");
+        }
+        else if(row == MENU_POOM_WIFI_ARP_CONFIG_PASS)
+        {
+            (void)snprintf(value,
+                           sizeof(value),
+                           "LEN %u",
+                           (unsigned)s_menu_poom_wifi_arp_cached_pass_len);
+        }
+        else
+        {
+            (void)snprintf(value,
+                           sizeof(value),
+                           "%s %u",
+                           menu_poom_wifi_arp_find_mode_str_(s_menu_poom_wifi_arp_find_mode),
+                           (unsigned)s_menu_poom_wifi_arp_target_port);
         }
 
-        (void)memset(line_item, 0, sizeof(line_item));
-
-        switch((menu_poom_wifi_arp_item_t)index)
+        poom_arduboy_draw_tiny_text(4, y, labels[row], WHITE);
+        poom_arduboy_draw_tiny_text(64, y, value, WHITE);
+        if(row == s_menu_poom_wifi_arp_config_selected)
         {
-            case MENU_POOM_WIFI_ARP_ITEM_SSID:
-                if(s_menu_poom_wifi_arp_cached_ssid[0] == '\0')
-                {
-                    (void)snprintf(line_item, sizeof(line_item), "SSID:<not set>");
-                }
-                else
-                {
-                    (void)snprintf(line_item, sizeof(line_item), "SSID:%.14s", s_menu_poom_wifi_arp_cached_ssid);
-                }
-                break;
-
-            case MENU_POOM_WIFI_ARP_ITEM_PASS:
-                (void)snprintf(line_item, sizeof(line_item), "PASS:len=%u", (unsigned)s_menu_poom_wifi_arp_cached_pass_len);
-                break;
-
-            case MENU_POOM_WIFI_ARP_ITEM_SCAN:
-                (void)snprintf(line_item, sizeof(line_item), "ARP Discovery");
-                break;
-            case MENU_POOM_WIFI_ARP_ITEM_PING:
-                (void)snprintf(line_item, sizeof(line_item), "Ping Discovery");
-                break;
-
-            case MENU_POOM_WIFI_ARP_ITEM_FIND_PORT:
-                (void)snprintf(line_item,
-                               sizeof(line_item),
-                               "Find %s:%u",
-                               menu_poom_wifi_arp_find_mode_str_(s_menu_poom_wifi_arp_find_mode),
-                               (unsigned)s_menu_poom_wifi_arp_target_port);
-                break;
-
-            case MENU_POOM_WIFI_ARP_ITEM_BACK:
-                (void)snprintf(line_item, sizeof(line_item), "Back");
-                break;
-
-            default:
-                (void)snprintf(line_item, sizeof(line_item), "?");
-                break;
-        }
-
-        const int16_t y = (int16_t)(14 + (int16_t)row * 10);
-        poom_arduboy_set_cursor(2, y);
-        (void)poom_arduboy_print(line_item);
-
-        if(index == (uint16_t)s_menu_poom_wifi_arp_selected)
-        {
-            poom_arduboy_fill_rect(0, (int16_t)(y - 1), ARDUBOY_WIDTH, 9, INVERT);
+            poom_arduboy_fill_rect(1, (int16_t)(y - 1), 120, 10, INVERT);
         }
     }
 
-    (void)snprintf(status_line, sizeof(status_line), "%.21s", s_menu_poom_wifi_arp_status);
-    poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(status_line);
+    menu_poom_wifi_arp_finish_frame_("CONFIG",
+                                     NULL,
+                                     "MOVE",
+                                     "SELECT",
+                                     NULL,
+                                     "BACK",
+                                     0U,
+                                     1U);
+}
 
-    poom_arduboy_display();
+static void menu_poom_wifi_arp_draw_start_select_(void)
+{
+    menu_poom_wifi_arp_begin_frame_();
+    const poom_ui_list_t list = {
+        .items = s_start_items,
+        .count = sizeof(s_start_items) / sizeof(s_start_items[0]),
+        .selected = s_menu_poom_wifi_arp_start_selected,
+        .visible_rows = 3U,
+    };
+    poom_ui_list_draw(&list);
+    menu_poom_wifi_arp_finish_frame_("START",
+                                     NULL,
+                                     "MOVE",
+                                     "SELECT",
+                                     NULL,
+                                     "BACK",
+                                     0U,
+                                     1U);
 }
 
 /**
@@ -1283,44 +1298,92 @@ static void menu_poom_wifi_arp_draw_edit_text_(const char* title, const char* he
  */
 static void menu_poom_wifi_arp_draw_edit_port_(void)
 {
-    char line_1[22];
-    char line_2[22];
-    char line_3[22];
-    char help[22];
-    uint8_t caret_pos;
+    char port_value[8];
+    char caret_line[8];
 
-    (void)snprintf(line_1, sizeof(line_1), "Type:%s", menu_poom_wifi_arp_find_mode_str_(s_menu_poom_wifi_arp_find_mode));
-    (void)snprintf(line_2, sizeof(line_2), "Port:%.5s", s_menu_poom_wifi_arp_port_digits);
-    (void)snprintf(help, sizeof(help), "U/D:num A:type HoldA");
+    (void)snprintf(port_value, sizeof(port_value), "%.5s", s_menu_poom_wifi_arp_port_digits);
+    (void)memset(caret_line, ' ', sizeof(caret_line));
+    caret_line[sizeof(caret_line) - 1U] = '\0';
+    caret_line[s_menu_poom_wifi_arp_port_cursor % 5U] = '^';
 
-    (void)memset(line_3, ' ', sizeof(line_3));
-    line_3[sizeof(line_3) - 1U] = '\0';
-    caret_pos = (uint8_t)(5U + (s_menu_poom_wifi_arp_port_cursor % 5U));
-    if (caret_pos < (uint8_t)(sizeof(line_3) - 1U))
+    menu_poom_wifi_arp_begin_frame_();
+    poom_arduboy_draw_tiny_text(4, 16, "MODE", WHITE);
+    poom_arduboy_draw_tiny_text(68, 16, menu_poom_wifi_arp_find_mode_str_(s_menu_poom_wifi_arp_find_mode), WHITE);
+    poom_arduboy_draw_tiny_text(4, 29, "PORT", WHITE);
+    poom_arduboy_draw_tiny_text(68, 29, port_value, WHITE);
+    poom_arduboy_draw_tiny_text(68, 38, caret_line, WHITE);
+    poom_arduboy_draw_tiny_text(4, 47, "U/D DIGIT  HOLD A SAVE", WHITE);
+    menu_poom_wifi_arp_finish_frame_("PORT CONFIG",
+                                     NULL,
+                                     "MOVE",
+                                     "MODE",
+                                     NULL,
+                                     "BACK",
+                                     0U,
+                                     1U);
+}
+
+static void menu_poom_wifi_arp_draw_port_config_select_(void)
+{
+    const size_t count = sizeof(s_tcp_preset_ports) / sizeof(s_tcp_preset_ports[0]);
+    const size_t visible = 4U;
+    const size_t selected = (s_find_choice < count) ? s_find_choice : count - 1U;
+    const size_t max_top = (count > visible) ? count - visible : 0U;
+    const size_t top = (selected > 2U) ?
+                           ((selected - 2U < max_top) ? selected - 2U : max_top) :
+                           0U;
+
+    menu_poom_wifi_arp_begin_frame_();
+    poom_arduboy_draw_tiny_text(2, 13, "SERVICE", WHITE);
+    poom_arduboy_draw_tiny_text(64, 13, "PROTO", WHITE);
+    poom_arduboy_draw_tiny_text(101, 13, "PORT", WHITE);
+
+    for(size_t row = 0U; row < visible; ++row)
     {
-        line_3[caret_pos] = '^';
+        const size_t index = top + row;
+        if(index >= count)
+        {
+            break;
+        }
+
+        char port_value[8];
+        const int16_t y = (int16_t)(22 + row * 8U);
+        const char *protocol = "TCP";
+        if(index == 0U)
+        {
+            protocol = menu_poom_wifi_arp_find_mode_str_(s_menu_poom_wifi_arp_find_mode);
+            (void)snprintf(port_value,
+                           sizeof(port_value),
+                           "%u",
+                           (unsigned)s_menu_poom_wifi_arp_target_port);
+        }
+        else
+        {
+            (void)snprintf(port_value,
+                           sizeof(port_value),
+                           "%u",
+                           (unsigned)s_tcp_preset_ports[index]);
+        }
+
+        poom_arduboy_draw_tiny_text(2, y, s_tcp_preset_names[index], WHITE);
+        poom_arduboy_draw_tiny_text(64, y, protocol, WHITE);
+        poom_arduboy_draw_tiny_text(101, y, port_value, WHITE);
+
+        if(index == selected)
+        {
+            poom_arduboy_fill_rect(1, (int16_t)(y - 1), 120, 7, INVERT);
+        }
     }
 
-    poom_arduboy_clear();
-    poom_arduboy_set_text_size(1);
-    menu_poom_wifi_arp_draw_title_(NULL);
-
-    poom_arduboy_set_cursor(2, 14);
-    (void)poom_arduboy_print(F("FIND PORT"));
-
-    poom_arduboy_set_cursor(2, 26);
-    (void)poom_arduboy_print(line_1);
-
-    poom_arduboy_set_cursor(2, 36);
-    (void)poom_arduboy_print(line_2);
-
-    poom_arduboy_set_cursor(2, 46);
-    (void)poom_arduboy_print(line_3);
-
-    poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(help);
-
-    poom_arduboy_display();
+    poom_ui_scrollbar_draw(top, visible, count);
+    menu_poom_wifi_arp_finish_frame_("PORT CONFIG",
+                                     NULL,
+                                     "MOVE",
+                                     "SELECT",
+                                     NULL,
+                                     "BACK",
+                                     0U,
+                                     1U);
 }
 
 /**
@@ -1694,40 +1757,59 @@ static void menu_net_draw_tcp_(void)
     char line[32];
     poom_wifi_arp_progress_t progress;
     portENTER_CRITICAL(&s_net_lock); progress = s_net_progress; portEXIT_CRITICAL(&s_net_lock);
-    poom_arduboy_clear(); poom_arduboy_set_text_size(1);
-    poom_arduboy_set_cursor(0, 2); (void)poom_arduboy_print("FULL TCP SCAN");
-    poom_arduboy_fill_rect(0, 0, ARDUBOY_WIDTH, 11, INVERT);
+    const char *control_ud = NULL;
+    const char *control_a = NULL;
+    const char *control_b = "BACK";
+    menu_poom_wifi_arp_begin_frame_();
     if(s_menu_poom_wifi_arp_state == MENU_POOM_WIFI_ARP_STATE_TCP_READY) {
-        poom_arduboy_set_cursor(0, 15); (void)poom_arduboy_print(s_menu_poom_wifi_arp_host_scan_ip);
-        poom_arduboy_set_cursor(0, 27); (void)poom_arduboy_print("TCP ports 1-65535");
-        poom_arduboy_set_cursor(0, 39); (void)poom_arduboy_print(s_net_error == ESP_ERR_NO_MEM ? "Task needs memory" : "May take minutes");
-        poom_arduboy_set_cursor(0, 56); (void)poom_arduboy_print("A:START       B:BACK");
+        poom_arduboy_draw_tiny_text(2, 18, s_menu_poom_wifi_arp_host_scan_ip, WHITE);
+        poom_arduboy_draw_tiny_text(2, 28, "TCP PORTS 1-65535", WHITE);
+        poom_arduboy_draw_tiny_text(2,
+                                    39,
+                                    s_net_error == ESP_ERR_NO_MEM ? "TASK NEEDS MEMORY" : "MAY TAKE MINUTES",
+                                    WHITE);
+        control_a = "START";
     } else if(s_menu_poom_wifi_arp_state == MENU_POOM_WIFI_ARP_STATE_TCP_WAIT) {
-        poom_arduboy_set_cursor(0, 14); (void)poom_arduboy_print(s_menu_poom_wifi_arp_host_scan_ip);
+        poom_arduboy_draw_tiny_text(2, 17, s_menu_poom_wifi_arp_host_scan_ip, WHITE);
         (void)snprintf(line, sizeof(line), "%lu/%lu scanned", (unsigned long)progress.completed, (unsigned long)progress.total);
-        poom_arduboy_set_cursor(0, 25); (void)poom_arduboy_print(line);
+        poom_arduboy_draw_tiny_text(2, 27, line, WHITE);
         (void)snprintf(line, sizeof(line), "Open %lu  Errors %lu", (unsigned long)progress.found, (unsigned long)progress.errors);
-        poom_arduboy_set_cursor(0, 36); (void)poom_arduboy_print(line);
-        poom_arduboy_set_cursor(0, 47); (void)poom_arduboy_print(menu_net_cancelled_(NULL) ? "Stopping..." : "Checking this host");
-        poom_arduboy_set_cursor(0, 56); (void)poom_arduboy_print("B:STOP");
+        poom_arduboy_draw_tiny_text(2, 38, line, WHITE);
+        poom_arduboy_draw_tiny_text(2,
+                                    47,
+                                    menu_net_cancelled_(NULL) ? "STOPPING..." : "CHECKING HOST",
+                                    WHITE);
+        control_b = "STOP";
     } else {
         (void)snprintf(line, sizeof(line), "%s %lu/%lu", progress.cancelled ? "Stopped" : s_net_error == ESP_OK ? "Done" : "Error",
                        (unsigned long)progress.completed, (unsigned long)progress.total);
-        poom_arduboy_set_cursor(0, 14); (void)poom_arduboy_print(line);
+        poom_arduboy_draw_tiny_text(2, 17, line, WHITE);
         uint32_t port = s_tcp_page;
         for(unsigned row = 0U; row < 3U; ++row) {
             const uint16_t found = menu_net_next_open_(port);
             if(!found) {
-                if(row == 0U) { poom_arduboy_set_cursor(0, 34); (void)poom_arduboy_print(progress.errors ? "Probe errors occurred" : "No open ports found"); }
+                if(row == 0U) {
+                    poom_arduboy_draw_tiny_text(2,
+                                                28,
+                                                progress.errors ? "PROBE ERRORS" : "NO OPEN PORTS",
+                                                WHITE);
+                }
                 break;
             }
             (void)snprintf(line, sizeof(line), "TCP %u OPEN", found);
-            poom_arduboy_set_cursor(0, 24 + row * 10); (void)poom_arduboy_print(line);
+            poom_arduboy_draw_tiny_text(2, (int16_t)(27 + row * 9U), line, WHITE);
             port = (uint32_t)found + 1U;
         }
-        poom_arduboy_set_cursor(0, 56); (void)poom_arduboy_print("UP/DN ports   B:BACK");
+        control_ud = "MOVE";
     }
-    poom_arduboy_display();
+    menu_poom_wifi_arp_finish_frame_("FULL TCP",
+                                     NULL,
+                                     control_ud,
+                                     control_a,
+                                     NULL,
+                                     control_b,
+                                     0U,
+                                     1U);
 }
 
 static void menu_poom_wifi_arp_status_task_(void* task_arg)
@@ -1767,6 +1849,12 @@ static void menu_poom_wifi_arp_status_task_(void* task_arg)
             case MENU_POOM_WIFI_ARP_STATE_MAIN:
                 menu_poom_wifi_arp_draw_main_(wifi_ready);
                 break;
+            case MENU_POOM_WIFI_ARP_STATE_CONFIG:
+                menu_poom_wifi_arp_draw_config_();
+                break;
+            case MENU_POOM_WIFI_ARP_STATE_START_SELECT:
+                menu_poom_wifi_arp_draw_start_select_();
+                break;
             case MENU_POOM_WIFI_ARP_STATE_EDIT_SSID:
                 menu_poom_wifi_arp_draw_edit_text_("Edit SSID", "A:Set HoldA:Save");
                 break;
@@ -1776,19 +1864,9 @@ static void menu_poom_wifi_arp_status_task_(void* task_arg)
             case MENU_POOM_WIFI_ARP_STATE_EDIT_PORT:
                 menu_poom_wifi_arp_draw_edit_port_();
                 break;
-            case MENU_POOM_WIFI_ARP_STATE_FIND_SELECT: {
-                poom_arduboy_clear(); poom_arduboy_set_text_size(1);
-                menu_poom_wifi_arp_draw_title_(NULL);
-                const unsigned first = (s_find_choice / 4U) * 4U;
-                for(unsigned i = first; i < 7U && i < first + 4U; ++i) {
-                    const int y = 14 + (int)(i - first) * 10;
-                    poom_arduboy_set_cursor(2, y); (void)poom_arduboy_print(s_tcp_presets[i]);
-                    if(i == s_find_choice) poom_arduboy_fill_rect(0, y - 1, ARDUBOY_WIDTH, 9, INVERT);
-                }
-                poom_arduboy_set_cursor(0, 56); (void)poom_arduboy_print("A:SELECT      B:BACK");
-                poom_arduboy_display();
+            case MENU_POOM_WIFI_ARP_STATE_FIND_SELECT:
+                menu_poom_wifi_arp_draw_port_config_select_();
                 break;
-            }
             case MENU_POOM_WIFI_ARP_STATE_SCAN_WAIT: {
                 const bool sta_connected = poom_wifi_ctrl_sta_is_connected();
                 if (!wifi_ready)
@@ -2064,57 +2142,98 @@ static void menu_poom_wifi_arp_handle_edit_port_button_(uint8_t button)
  */
 static void menu_poom_wifi_arp_handle_main_button_(uint8_t button)
 {
-    if(button == BTN_UP)
+    if(button == BTN_UP || button == BTN_DOWN)
     {
-        if(s_menu_poom_wifi_arp_selected == 0)
+        const int delta = (button == BTN_UP) ? -1 : 1;
+        s_menu_poom_wifi_arp_selected =
+            (menu_poom_wifi_arp_item_t)poom_ui_list_step(s_menu_poom_wifi_arp_selected,
+                                                         MENU_POOM_WIFI_ARP_ITEM_COUNT,
+                                                         delta,
+                                                         true);
+        return;
+    }
+
+    if(button == BTN_A)
+    {
+        if(s_menu_poom_wifi_arp_selected == MENU_POOM_WIFI_ARP_ITEM_START)
         {
-            s_menu_poom_wifi_arp_selected = (menu_poom_wifi_arp_item_t)(MENU_POOM_WIFI_ARP_ITEM_COUNT - 1U);
+            s_menu_poom_wifi_arp_start_selected = MENU_POOM_WIFI_ARP_START_ARP;
+            s_menu_poom_wifi_arp_state = MENU_POOM_WIFI_ARP_STATE_START_SELECT;
+        }
+        else if(s_menu_poom_wifi_arp_selected == MENU_POOM_WIFI_ARP_ITEM_CONFIG)
+        {
+            s_menu_poom_wifi_arp_config_selected = MENU_POOM_WIFI_ARP_CONFIG_SSID;
+            s_menu_poom_wifi_arp_state = MENU_POOM_WIFI_ARP_STATE_CONFIG;
+        }
+    }
+}
+
+static void menu_poom_wifi_arp_start_discovery_(bool ping)
+{
+    s_ping_discovery = ping;
+    s_menu_poom_wifi_arp_scan_started = false;
+    s_menu_poom_wifi_arp_scan_connect_started = false;
+    s_menu_poom_wifi_arp_scan_connect_wait_cycles = 0U;
+    s_menu_poom_wifi_arp_scan_count = 0U;
+    s_menu_poom_wifi_arp_state = MENU_POOM_WIFI_ARP_STATE_SCAN_WAIT;
+}
+
+static void menu_poom_wifi_arp_handle_start_select_button_(uint8_t button)
+{
+    if(button == BTN_UP || button == BTN_DOWN)
+    {
+        s_menu_poom_wifi_arp_start_selected =
+            (uint8_t)poom_ui_list_step(s_menu_poom_wifi_arp_start_selected,
+                                       MENU_POOM_WIFI_ARP_START_COUNT,
+                                       (button == BTN_UP) ? -1 : 1,
+                                       true);
+    }
+    else if(button == BTN_A)
+    {
+        if(s_menu_poom_wifi_arp_start_selected == MENU_POOM_WIFI_ARP_START_ARP)
+        {
+            menu_poom_wifi_arp_start_discovery_(false);
         }
         else
         {
-            s_menu_poom_wifi_arp_selected = (menu_poom_wifi_arp_item_t)(s_menu_poom_wifi_arp_selected - 1);
+            menu_poom_wifi_arp_start_discovery_(true);
         }
-        menu_poom_wifi_arp_adjust_window_();
-        return;
     }
-
-    if(button == BTN_DOWN)
+    else if(button == BTN_B)
     {
-        s_menu_poom_wifi_arp_selected = (menu_poom_wifi_arp_item_t)((s_menu_poom_wifi_arp_selected + 1U) % MENU_POOM_WIFI_ARP_ITEM_COUNT);
-        menu_poom_wifi_arp_adjust_window_();
-        return;
+        s_menu_poom_wifi_arp_state = MENU_POOM_WIFI_ARP_STATE_MAIN;
     }
+}
 
-    if(button != BTN_A)
+static void menu_poom_wifi_arp_handle_config_button_(uint8_t button)
+{
+    if(button == BTN_UP || button == BTN_DOWN)
     {
-        return;
+        s_menu_poom_wifi_arp_config_selected =
+            (uint8_t)poom_ui_list_step(s_menu_poom_wifi_arp_config_selected,
+                                       MENU_POOM_WIFI_ARP_CONFIG_COUNT,
+                                       (button == BTN_UP) ? -1 : 1,
+                                       true);
     }
-
-    switch(s_menu_poom_wifi_arp_selected)
+    else if(button == BTN_A)
     {
-        case MENU_POOM_WIFI_ARP_ITEM_SSID:
+        if(s_menu_poom_wifi_arp_config_selected == MENU_POOM_WIFI_ARP_CONFIG_SSID)
+        {
             menu_poom_wifi_arp_enter_edit_ssid_();
-            break;
-        case MENU_POOM_WIFI_ARP_ITEM_PASS:
+        }
+        else if(s_menu_poom_wifi_arp_config_selected == MENU_POOM_WIFI_ARP_CONFIG_PASS)
+        {
             menu_poom_wifi_arp_enter_edit_pass_();
-            break;
-        case MENU_POOM_WIFI_ARP_ITEM_SCAN:
-        case MENU_POOM_WIFI_ARP_ITEM_PING:
-            s_ping_discovery = s_menu_poom_wifi_arp_selected == MENU_POOM_WIFI_ARP_ITEM_PING;
-            s_menu_poom_wifi_arp_scan_started = false;
-            s_menu_poom_wifi_arp_scan_connect_started = false;
-            s_menu_poom_wifi_arp_scan_connect_wait_cycles = 0U;
-            s_menu_poom_wifi_arp_scan_count = 0U;
-            s_menu_poom_wifi_arp_state = MENU_POOM_WIFI_ARP_STATE_SCAN_WAIT;
-            break;
-        case MENU_POOM_WIFI_ARP_ITEM_FIND_PORT:
+        }
+        else
+        {
             s_find_choice = 0U;
             s_menu_poom_wifi_arp_state = MENU_POOM_WIFI_ARP_STATE_FIND_SELECT;
-            break;
-        case MENU_POOM_WIFI_ARP_ITEM_BACK:
-        default:
-            s_menu_poom_wifi_arp_exit_requested = true;
-            break;
+        }
+    }
+    else if(button == BTN_B)
+    {
+        s_menu_poom_wifi_arp_state = MENU_POOM_WIFI_ARP_STATE_MAIN;
     }
 }
 
@@ -2336,6 +2455,18 @@ static void menu_poom_wifi_arp_button_cb_(const poom_sbus_msg_t* msg, void* user
 
     if(button_msg.event == BUTTON_SINGLE_CLICK)
     {
+        if(s_menu_poom_wifi_arp_state == MENU_POOM_WIFI_ARP_STATE_CONFIG)
+        {
+            menu_poom_wifi_arp_handle_config_button_(button_msg.button);
+            return;
+        }
+
+        if(s_menu_poom_wifi_arp_state == MENU_POOM_WIFI_ARP_STATE_START_SELECT)
+        {
+            menu_poom_wifi_arp_handle_start_select_button_(button_msg.button);
+            return;
+        }
+
         if(s_menu_poom_wifi_arp_state == MENU_POOM_WIFI_ARP_STATE_SCAN_LIST)
         {
             if (button_msg.button == BTN_UP)
@@ -2415,9 +2546,15 @@ static void menu_poom_wifi_arp_button_cb_(const poom_sbus_msg_t* msg, void* user
 
         if (s_menu_poom_wifi_arp_state == MENU_POOM_WIFI_ARP_STATE_HOST_SCAN_RESULT)
         {
-            if (button_msg.button == BTN_A)
+            if (button_msg.button == BTN_LEFT)
             {
-                s_menu_poom_wifi_arp_host_scan_page = (uint8_t)((s_menu_poom_wifi_arp_host_scan_page + 1U) & 0x01U);
+                s_menu_poom_wifi_arp_host_scan_page =
+                    (uint8_t)((s_menu_poom_wifi_arp_host_scan_page + 3U) % 4U);
+            }
+            else if (button_msg.button == BTN_RIGHT || button_msg.button == BTN_A)
+            {
+                s_menu_poom_wifi_arp_host_scan_page =
+                    (uint8_t)((s_menu_poom_wifi_arp_host_scan_page + 1U) % 4U);
             }
             return;
         }
@@ -2495,8 +2632,9 @@ void menu_poom_wifi_arp_show(void)
     s_menu_poom_wifi_arp_active = true;
     s_menu_poom_wifi_arp_exit_requested = false;
     s_menu_poom_wifi_arp_state = MENU_POOM_WIFI_ARP_STATE_MAIN;
-    s_menu_poom_wifi_arp_selected = MENU_POOM_WIFI_ARP_ITEM_SSID;
-    s_menu_poom_wifi_arp_window_start = 0U;
+    s_menu_poom_wifi_arp_selected = MENU_POOM_WIFI_ARP_ITEM_START;
+    s_menu_poom_wifi_arp_config_selected = MENU_POOM_WIFI_ARP_CONFIG_SSID;
+    s_menu_poom_wifi_arp_start_selected = MENU_POOM_WIFI_ARP_START_ARP;
     (void)snprintf(s_menu_poom_wifi_arp_status, sizeof(s_menu_poom_wifi_arp_status), "A:Select  B:Exit");
     s_menu_poom_wifi_arp_status_hold_cycles = 0U;
 
