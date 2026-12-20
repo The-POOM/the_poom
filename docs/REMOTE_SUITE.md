@@ -13,6 +13,10 @@ Open **THE ZEN → REMOTE SUITE** to use a custom button layout with a remote fr
 
 Choose **OPEN REMOTE** and select a saved layout. Press a direction to send its assigned signal. Hold **A** and press a direction to send a command from the second layer. The playback screen shows the regular buttons and last command sent. Holding **A** switches the screen to the **[FN]** shortcuts. Tap **A** or **B** to send its standalone assignment. Hold **A** and press **B** to use the **A + B** assignment. After either type of shortcut, releasing the buttons sends no additional command. Hold **B** for one second to return to Remote Suite. If B is unassigned, a tap also goes back.
 
+## Aircon remotes
+
+Aircon remotes saved by [IR DISCOVERY](IR_DISCOVERY.md#find-an-aircon) appear with the other remotes and open their own screen: **Left/Right** picks mode, temperature or fan, **Up/Down** changes it, **A** sends, a tap of **B** turns the aircon off, and holding **B** exits. They have no slots, so **EDIT REMOTE** does not apply to them.
+
 ## Edit or delete a layout
 
 - **EDIT REMOTE** opens the current assignments. The assignment list includes the original Flipper file’s commands and the copies already in the layout. Choose **Unassigned** to clear a slot. Hold **A** for one second or select **SAVE LAYOUT** to update the selected layout under the same name. Older layouts ask you to select their original file once. Saving remembers that link. If the original is unavailable, press **B** at the source picker to edit using the saved commands.
@@ -23,4 +27,5 @@ Choose **OPEN REMOTE** and select a saved layout. Press a direction to send its 
 - Import a saved IR Discovery profile that includes both parsed and RAW commands.
 - Assign commands to a plain direction and the same direction with the A modifier. Save the layout, reboot and verify both commands on the TV.
 - Check that standalone A and B send their assignments, releasing A after a shortcut sends no extra command, A + B sends only its own assignment, and holding B on its own returns to Remote Suite without sending its assignment.
+- Open a saved aircon remote, change each setting, send with A, turn off with a tap of B and exit with a hold of B.
 - Exit Remote Suite with B and verify that POOM returns to **THE ZEN**. Open the original profile through **IR UNIV → FLIPPER FILE** and verify its commands.
