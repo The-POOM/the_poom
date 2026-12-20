@@ -77,11 +77,11 @@ typedef struct
     uint8_t side; /* ir_aircon_side_t; an unsupported value sends the protocol default */
 } ir_aircon_state_t;
 
-/** The state IR Discovery sends while it sweeps: on, cool, 24 C, fan 1,
- * airflow as each remote sends it by default. */
+/** The safe state: on, cool, 24 C, fan 1, airflow left to each protocol's default. */
 ir_aircon_state_t ir_aircon_safe_state(void);
 
-/** The safe state with the protocol's default airflow filled in, for the remote screen. */
+/** The safe state with the protocol's default airflow filled in. IR Discovery
+ * sends it while sweeping and the remote screen opens with it. */
 ir_aircon_state_t ir_aircon_protocol_start_state(unsigned protocol);
 
 /** Number of fixed fan speeds the protocol can send (3 to 5). */
