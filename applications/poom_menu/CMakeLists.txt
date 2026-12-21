@@ -22,4 +22,5 @@ idf_component_register(
         poom_sbus
         poom_ui_menu
         sd_card
+        poom_i2c_as5600
 )
