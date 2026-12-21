@@ -99,3 +99,12 @@ void buzzer_set_volume(uint8_t percent)
     }
     s_buzzer_duty = (BUZZER_DUTY_HALF_SCALE * (uint32_t)percent) / 100U;
 }
+
+void buzzer_set_volume_permille(uint16_t permille)
+{
+    if (permille > 1000U)
+    {
+        permille = 1000U;
+    }
+    s_buzzer_duty = (BUZZER_DUTY_HALF_SCALE * (uint32_t)permille) / 1000U;
+}

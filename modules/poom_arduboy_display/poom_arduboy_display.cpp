@@ -25,6 +25,11 @@ static int16_t s_cursor_x = 0;
 static int16_t s_cursor_y = 0;
 static uint8_t s_text_size = 1;
 static int8_t s_x_shift = (int8_t)POOM_ARDUBOY_OLED_X_SHIFT;
+/* Optional 180-degree rotation applied only when frames are sent to the
+ * panel, so apps keep drawing in normal coordinates. */
+static volatile bool s_rotate_180 = false;
+/* Scratch page for the rotated output; static so callers' stacks don't grow. */
+static uint8_t s_rotated_page[ARDUBOY_WIDTH];
 
 /* 3x5 font: digits, upper-case ASCII letters and the punctuation used by
  * instrument views.  Keeping it here gives every app the same compact text
@@ -149,16 +154,47 @@ static void draw_char5x7_(int16_t x, int16_t y, char c)
     }
 }
 
+/** @brief Reverses the bit order of one byte (bit 0 <-> bit 7). */
+static uint8_t reverse_bits_(uint8_t value)
+{
+    value = (uint8_t)(((value & 0xF0U) >> 4) | ((value & 0x0FU) << 4));
+    value = (uint8_t)(((value & 0xCCU) >> 2) | ((value & 0x33U) << 2));
+    value = (uint8_t)(((value & 0xAAU) >> 1) | ((value & 0x55U) << 1));
+    return value;
+}
+
+/**
+ * @brief Returns one page of the framebuffer as it should appear on the panel.
+ *
+ * When the 180-degree rotation is on, pixel (x, y) moves to
+ * (WIDTH - 1 - x, HEIGHT - 1 - y): the page order is reversed, the columns
+ * are reversed and the bits inside each column byte are reversed.
+ */
+static const uint8_t *page_source_(int page, bool rotate, uint8_t *rotated)
+{
+    const int pages = (ARDUBOY_HEIGHT / 8);
+
+    if (!rotate)
+    {
+        return &s_buffer[(size_t)page * (size_t)ARDUBOY_WIDTH];
+    }
+
+    const uint8_t *src = &s_buffer[(size_t)(pages - 1 - page) * (size_t)ARDUBOY_WIDTH];
+    for (int x = 0; x < ARDUBOY_WIDTH; x++)
+    {
+        rotated[x] = reverse_bits_(src[(ARDUBOY_WIDTH - 1) - x]);
+    }
+    return rotated;
+}
+
 /**
  * @brief Internal helper for `flush_page_shifted`.
  *
- * @param[in] page Parameter passed to the function.
- * @return void
+ * @param[in] src One panel-ready page of framebuffer data.
+ * @return const uint8_t *
  */
-static const uint8_t *flush_page_shifted_(int page, uint8_t *shifted)
+static const uint8_t *flush_page_shifted_(const uint8_t *src, uint8_t *shifted)
 {
-    const uint8_t *src = &s_buffer[(size_t)page * (size_t)ARDUBOY_WIDTH];
-
     if (s_x_shift == 0)
     {
         return src;
@@ -215,6 +251,16 @@ void poom_arduboy_set_x_shift(int8_t shift)
     s_display_shadow_valid = false;
 }
 
+void poom_arduboy_set_rotate_180(bool rotated)
+{
+    s_rotate_180 = rotated;
+}
+
+bool poom_arduboy_get_rotate_180(void)
+{
+    return s_rotate_180;
+}
+
 uint8_t *poom_arduboy_get_buffer(void)
 {
     return s_buffer;
@@ -248,9 +294,11 @@ void poom_arduboy_display(void)
 {
     uint8_t shifted[ARDUBOY_WIDTH];
     const int pages = (ARDUBOY_HEIGHT / 8);
+    const bool rotate = s_rotate_180;
     for (int page = 0; page < pages; page++)
     {
-        flush_changed_page_(page, flush_page_shifted_(page, shifted));
+        const uint8_t *src = page_source_(page, rotate, s_rotated_page);
+        flush_changed_page_(page, flush_page_shifted_(src, shifted));
     }
     s_display_shadow_valid = true;
 }
