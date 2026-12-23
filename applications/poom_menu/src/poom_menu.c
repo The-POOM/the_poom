@@ -87,6 +87,7 @@
 #include "menu_tv_off.h"
 #include "menu_ir_identify.h"
 #include "menu_remote_suite.h"
+#include "menu_rf_geiger.h"
 #include "menu_wifi_detector.h"
 #include "menu_zigbee_isolation.h"
 #include "menu_zigbee_recon.h"
@@ -1118,6 +1119,13 @@ static void action_scanner_core_(void)
 }
 
 /** Opens the live Wi-Fi channel spectrum instrument. */
+static void action_rf_geiger_(void)
+{
+    detach_menu_();
+    vTaskDelay(pdMS_TO_TICKS(180U));
+    menu_rf_geiger_show();
+}
+
 static void action_spectrum_(void)
 {
     printf("[SPECTRUM] menu action\n");
@@ -1313,6 +1321,7 @@ static const poom_menu_item_t s_apps_beast[] = {
     {"SNNIFER RT", action_sniffer_rt_},
     {"SCAN CHANNELS", action_scanner_core_},
     {"SPECTRUM", action_spectrum_},
+    {"RF GEIGER", action_rf_geiger_},
     {"DEVICE INSPECTOR", action_device_inspector_},
     {"WIFI GUARD", action_wifi_guard_},
     {"WIFI RECON", action_wifi_recon_},
