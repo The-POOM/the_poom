@@ -28,8 +28,6 @@ static int8_t s_x_shift = (int8_t)POOM_ARDUBOY_OLED_X_SHIFT;
 /* Optional 180-degree rotation applied only when frames are sent to the
  * panel, so apps keep drawing in normal coordinates. */
 static volatile bool s_rotate_180 = false;
-/* Scratch page for the rotated output; static so callers' stacks don't grow. */
-static uint8_t s_rotated_page[ARDUBOY_WIDTH];
 
 /* 3x5 font: digits, upper-case ASCII letters and the punctuation used by
  * instrument views.  Keeping it here gives every app the same compact text
@@ -166,53 +164,44 @@ static uint8_t reverse_bits_(uint8_t value)
 /**
  * @brief Returns one page of the framebuffer as it should appear on the panel.
  *
- * When the 180-degree rotation is on, pixel (x, y) moves to
+ * Applies the optional 180-degree rotation and the SH1106 column shift in a
+ * single pass into the caller's `out` page, so no second scratch buffer is
+ * needed.  With the rotation on, pixel (x, y) moves to
  * (WIDTH - 1 - x, HEIGHT - 1 - y): the page order is reversed, the columns
- * are reversed and the bits inside each column byte are reversed.
+ * are reversed and the bits inside each column byte are reversed.  The shift
+ * then moves output column x to (x + shift) mod WIDTH, as before.  Every
+ * read comes from `s_buffer` and every write goes to `out`, so the two never
+ * overlap.
+ *
+ * @param[in]  page   Panel page to produce (0 = top of the panel).
+ * @param[in]  rotate True to turn the output 180 degrees.
+ * @param[out] out    ARDUBOY_WIDTH-byte scratch page.
+ * @return Pointer to the panel-ready page: `s_buffer` itself when neither
+ *         rotation nor shift is needed, otherwise `out`.
  */
-static const uint8_t *page_source_(int page, bool rotate, uint8_t *rotated)
+static const uint8_t *page_for_panel_(int page, bool rotate, uint8_t *out)
 {
     const int pages = (ARDUBOY_HEIGHT / 8);
+    const int src_page = rotate ? ((pages - 1) - page) : page;
+    const uint8_t *src = &s_buffer[(size_t)src_page * (size_t)ARDUBOY_WIDTH];
 
-    if (!rotate)
+    int shift = (int)s_x_shift % ARDUBOY_WIDTH;
+    if (shift < 0)
     {
-        return &s_buffer[(size_t)page * (size_t)ARDUBOY_WIDTH];
+        shift += ARDUBOY_WIDTH;
     }
 
-    const uint8_t *src = &s_buffer[(size_t)(pages - 1 - page) * (size_t)ARDUBOY_WIDTH];
-    for (int x = 0; x < ARDUBOY_WIDTH; x++)
-    {
-        rotated[x] = reverse_bits_(src[(ARDUBOY_WIDTH - 1) - x]);
-    }
-    return rotated;
-}
-
-/**
- * @brief Internal helper for `flush_page_shifted`.
- *
- * @param[in] src One panel-ready page of framebuffer data.
- * @return const uint8_t *
- */
-static const uint8_t *flush_page_shifted_(const uint8_t *src, uint8_t *shifted)
-{
-    if (s_x_shift == 0)
+    if (!rotate && (shift == 0))
     {
         return src;
     }
-    else
-    {
-        int shift = (int)s_x_shift % ARDUBOY_WIDTH;
-        if (shift < 0)
-        {
-            shift += ARDUBOY_WIDTH;
-        }
 
-        for (int x = 0; x < ARDUBOY_WIDTH; x++)
-        {
-            shifted[(x + shift) & (ARDUBOY_WIDTH - 1)] = src[x];
-        }
+    for (int x = 0; x < ARDUBOY_WIDTH; x++)
+    {
+        const uint8_t value = rotate ? reverse_bits_(src[(ARDUBOY_WIDTH - 1) - x]) : src[x];
+        out[(x + shift) & (ARDUBOY_WIDTH - 1)] = value;
     }
-    return shifted;
+    return out;
 }
 
 static void flush_changed_page_(int page, const uint8_t *page_data)
@@ -297,8 +286,7 @@ void poom_arduboy_display(void)
     const bool rotate = s_rotate_180;
     for (int page = 0; page < pages; page++)
     {
-        const uint8_t *src = page_source_(page, rotate, s_rotated_page);
-        flush_changed_page_(page, flush_page_shifted_(src, shifted));
+        flush_changed_page_(page, page_for_panel_(page, rotate, shifted));
     }
     s_display_shadow_valid = true;
 }
