@@ -9,6 +9,7 @@ list(REMOVE_ITEM POOM_APP_PACK_SRCS
 )
 
 list(APPEND POOM_APP_PACK_SRCS
+    "${COMPONENT_DIR}/src/menu_nfc_card_art.c"
     "${COMPONENT_DIR}/src/menu_tv_off.c"
     "${COMPONENT_DIR}/src/menu_ir_identify.c"
     "${COMPONENT_DIR}/src/menu_ir_list_view.c"
@@ -80,6 +81,7 @@ set(POOM_APP_PACK_REQUIRES
 	    poom_led_rainbow
 	    poom_midi
 	    poom_arduboy_display
+	    poom_ui_menu
 	    poom_gfx
 	    poom_sbus
 	    poom_sd_browser

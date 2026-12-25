@@ -2,6 +2,7 @@
 // Copyright (c) 2026 THE POOM
 
 #include "menu_nfc.h"
+#include "menu_nfc_card_art.h"
 
 #include <errno.h>
 #include <ctype.h>
@@ -41,6 +42,7 @@
 #include "poom_game_store.h"
 #include "poom_secrets_store.h"
 #include "poom_ui_keyboard.h"
+#include "poom_ui_menu.h"
 #include "poom_wifi_ctrl.h"
 #include "sd_card.h"
 
@@ -68,28 +70,18 @@
 #define MENU_NFC_NAME_SCROLL_STEP_MS (350U)
 #define MENU_NFC_NAME_SCROLL_GAP (3U)
 
-#define HEADER_H (11)
-#define BOX_Y (12)
-#define BOX_H (40)
-
-#define LIST_Y0 (16)
-#define ROW_STEP (12)
-#define ROW_HILITE_H (11)
 #define VISIBLE_ROWS (3)
-
-#define MAIN_LIST_Y0 (14)
-#define MAIN_ROW_STEP (10)
-#define MAIN_ROW_HILITE_H (9)
-
-#define MENU_NFC_INFO_Y0 (15)
-#define MENU_NFC_INFO_STEP (9)
-#define MENU_NFC_SCAN_INFO_MAX_LINES (40U)
+#define MENU_NFC_SCAN_INFO_MAX_LINES (64U)
+#define MENU_NFC_SCAN_LINE_MAX (30U)
 #define MENU_NFC_SCAN_SUMMARY_LINES (3U)
-#define MENU_NFC_SCAN_INFO_VISIBLE_LINES (4U)
+#define MENU_NFC_SCAN_RESULT_VISIBLE_LINES (5U)
+#define MENU_NFC_SCAN_INFO_VISIBLE_LINES (5U)
 #define MENU_NFC_BUSY_BAR_X (18)
 #define MENU_NFC_BUSY_BAR_Y (43)
 #define MENU_NFC_BUSY_BAR_W (92)
 #define MENU_NFC_BUSY_BAR_H (6)
+#define MENU_NFC_MIFARE_KEY_SIZE (6U)
+#define MENU_NFC_MIFARE_DISPLAY_KEYS (4U)
 
 /* ISO/IEC 14443-4 / NFC-A: SAK bit 5 indicates ISO-DEP capability. */
 #define MENU_NFC_NFCA_SAK_ISODEP_MASK (0x20U)
@@ -141,9 +133,10 @@ typedef struct
 typedef enum
 {
     MENU_NFC_OPT_SCAN = 0,
+    MENU_NFC_OPT_PAYMENT,
+    MENU_NFC_OPT_MIFARE,
     MENU_NFC_OPT_AMIIBO,
     MENU_NFC_OPT_EMULATE,
-    MENU_NFC_OPT_RESTORE,
     MENU_NFC_OPT_STORAGE,
     MENU_NFC_OPT_COUNT,
 } menu_nfc_opt_t;
@@ -151,10 +144,12 @@ typedef enum
 typedef enum
 {
     MENU_NFC_STATE_MAIN = 0,
+    MENU_NFC_STATE_SCAN_READY,
     MENU_NFC_STATE_SCAN_SCANNING,
     MENU_NFC_STATE_SCAN_RESULT,
     MENU_NFC_STATE_SCAN_INFO,
     MENU_NFC_STATE_SCAN_ACTIONS,
+    MENU_NFC_STATE_MIFARE_MENU,
     MENU_NFC_STATE_EMV_APP_SELECT,
     MENU_NFC_STATE_AMIIBO_MENU,
     MENU_NFC_STATE_AMIIBO_SCANNING,
@@ -182,9 +177,10 @@ static const char* menu_nfc_main_option_label_(menu_nfc_opt_t option)
     switch(option)
     {
         case MENU_NFC_OPT_SCAN: return "SCAN";
+        case MENU_NFC_OPT_PAYMENT: return "PAYMENT CARD";
+        case MENU_NFC_OPT_MIFARE: return "MIFARE CLASSIC";
         case MENU_NFC_OPT_AMIIBO: return "AMIIBO";
         case MENU_NFC_OPT_EMULATE: return "EMULATE";
-        case MENU_NFC_OPT_RESTORE: return "RESTORE MFC";
         case MENU_NFC_OPT_STORAGE: return "STORAGE";
         default: return "";
     }
@@ -194,6 +190,8 @@ static bool s_menu_nfc_active = false;
 static bool s_menu_nfc_buttons_subscribed = false;
 static bool s_menu_nfc_exit_requested = false;
 static bool s_menu_nfc_scan_requested = false;
+static bool s_menu_nfc_payment_mode = false;
+static bool s_menu_nfc_mifare_mode = false;
 static volatile bool s_menu_nfc_scan_cancel_requested = false;
 static volatile bool s_menu_nfc_mifare_read_active = false;
 static bool s_menu_nfc_mifare_read_requested = false;
@@ -204,6 +202,13 @@ static volatile bool s_menu_nfc_amiibo_search_requested = false;
 static TaskHandle_t s_menu_nfc_ui_task = NULL;
 static char s_menu_nfc_sbus_user[] = "menu_nfc";
 static bool s_menu_nfc_input_dirty = false;
+static uint8_t s_menu_nfc_mifare_menu_sel = 0U;
+
+/* Shared menu chrome used by the newer POOM applications.  NFC keeps its
+ * protocol/read state local, but uses the same frame, key icons and scrolling
+ * list/detail presentation as the rest of the firmware. */
+static poom_ui_frame_t s_menu_nfc_ui;
+static char s_menu_nfc_page_text[20];
 
 static menu_nfc_state_t s_state = MENU_NFC_STATE_MAIN;
 static menu_nfc_opt_t s_opt = MENU_NFC_OPT_SCAN;
@@ -244,7 +249,6 @@ typedef enum
     MENU_NFC_SCAN_ACT_READ_CARD,
     MENU_NFC_SCAN_ACT_READ_AGAIN,
     MENU_NFC_SCAN_ACT_READ_FULL,
-    MENU_NFC_SCAN_ACT_CHECK_PAYMENT,
     MENU_NFC_SCAN_ACT_SAVE_DUMP,
     MENU_NFC_SCAN_ACT_SAVE_SUMMARY,
     MENU_NFC_SCAN_ACT_SAVE_ID,
@@ -265,8 +269,8 @@ typedef struct
 typedef struct
 {
     menu_nfc_scan_kind_t kind;
-    char summary_lines[MENU_NFC_SCAN_SUMMARY_LINES][22];
-    char info_lines[MENU_NFC_SCAN_INFO_MAX_LINES][22];
+    char summary_lines[MENU_NFC_SCAN_SUMMARY_LINES][MENU_NFC_SCAN_LINE_MAX];
+    char info_lines[MENU_NFC_SCAN_INFO_MAX_LINES][MENU_NFC_SCAN_LINE_MAX];
     poom_nfc_profile_t profile;
     uint8_t info_count;
     uint8_t info_scroll;
@@ -300,6 +304,10 @@ typedef enum
 #define MENU_NFC_AMIIBO_EMU_PATH_MAX (128U)
 #define MENU_NFC_AMIIBO_TITLE_CHARS (13U)
 #define MENU_NFC_AMIIBO_ROW_CHARS (19U)
+/* USE AMIIBO list rows: same layout as poom_ui_list_draw(). */
+#define MENU_NFC_AMIIBO_VISIBLE_ROWS (5)
+#define MENU_NFC_AMIIBO_LIST_Y0 (12)
+#define MENU_NFC_AMIIBO_ROW_STEP (9)
 /* Search looks this many folder levels below the folder it starts in. */
 #define MENU_NFC_AMIIBO_SEARCH_DEPTH (4U)
 #define MENU_NFC_AMIIBO_SEARCH_DIRS_MAX (48U)
@@ -395,6 +403,7 @@ static bool menu_nfc_scan_meta_acquire_(void);
 static void menu_nfc_scan_meta_release_(void);
 static bool menu_nfc_emu_supported_(const poom_nfc_card_id_t *id);
 static void menu_nfc_prepare_generic_scan_view_(void);
+static bool menu_nfc_prepare_emv_scan_view_(void);
 static bool menu_nfc_dump_has_ndef_(const poom_nfc_dump_t *dump);
 static void menu_nfc_scan_save_to_sd_(void);
 static void menu_nfc_scan_save_embedded_(void);
@@ -415,6 +424,34 @@ static void menu_nfc_sd_add_item_(const char* name,
 static int menu_nfc_sd_dump_cmp_(const void* a, const void* b);
 static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx);
 static void menu_nfc_ui_task_(void *arg);
+
+static void menu_nfc_ui_begin_(const char *title)
+{
+    poom_arduboy_clear();
+    poom_arduboy_set_text_size(1);
+    poom_ui_frame_init(&s_menu_nfc_ui);
+    poom_ui_frame_header(&s_menu_nfc_ui, title ? title : "NFC");
+}
+
+static void menu_nfc_ui_finish_(const char *ud, const char *a, const char *b,
+                                int page, int pages)
+{
+    if((s_menu_nfc_ui.right == NULL) && (pages > 16))
+    {
+        (void)snprintf(s_menu_nfc_page_text,
+                       sizeof(s_menu_nfc_page_text),
+                       "%d/%d",
+                       page + 1,
+                       pages);
+        s_menu_nfc_ui.right = s_menu_nfc_page_text;
+        page = 0;
+        pages = 1;
+    }
+    poom_ui_frame_page(&s_menu_nfc_ui, page, pages);
+    poom_ui_frame_controls(&s_menu_nfc_ui, ud, a, b);
+    poom_ui_frame_finish(&s_menu_nfc_ui);
+    poom_arduboy_display();
+}
 
 /**
  * @brief Internal helper for `menu_nfc_request_redraw`.
@@ -462,24 +499,6 @@ static bool menu_nfc_t2t_cancel_requested_(void* user_ctx)
 
     return (context != NULL) &&
            ((xTaskGetTickCount() - context->started_tick) >= context->timeout_ticks);
-}
-
-/**
- * @brief Draws the current menu state.
- *
- * @param[in] title Parameter passed to the helper.
- * @return void
- */
-static void menu_nfc_draw_frame_(const char *title)
-{
-    poom_arduboy_clear();
-    poom_arduboy_set_text_size(1);
-
-    poom_arduboy_set_cursor(46, 2);
-    (void)poom_arduboy_print(title ? title : "NFC");
-    poom_arduboy_fill_rect(0, 0, ARDUBOY_WIDTH, HEADER_H, INVERT);
-
-    poom_arduboy_draw_rect(0, BOX_Y, ARDUBOY_WIDTH, BOX_H, WHITE);
 }
 
 /**
@@ -749,6 +768,16 @@ static void menu_nfc_line_copy_(const char* src, char out[22])
     (void)snprintf(out, 22U, "%.21s", (src != NULL) ? src : "");
 }
 
+static void menu_nfc_line_copy_long_(const char* src, char* out, size_t out_len)
+{
+    if((out == NULL) || (out_len == 0U))
+    {
+        return;
+    }
+
+    (void)snprintf(out, out_len, "%.*s", (int)(out_len - 1U), (src != NULL) ? src : "");
+}
+
 /**
  * @brief Appends one scan info line when space remains.
  *
@@ -762,8 +791,40 @@ static void menu_nfc_scan_info_add_(const char* text)
         return;
     }
 
-    menu_nfc_line_copy_(text, s_scan_meta->info_lines[s_scan_meta->info_count]);
+    menu_nfc_line_copy_long_(text,
+                             s_scan_meta->info_lines[s_scan_meta->info_count],
+                             sizeof(s_scan_meta->info_lines[s_scan_meta->info_count]));
     s_scan_meta->info_count++;
+}
+
+static void menu_nfc_scan_info_add_uid_(void)
+{
+    char hex[POOM_NFC_CARD_UID_MAX * 2U + 1U];
+    char line[MENU_NFC_SCAN_LINE_MAX];
+    size_t offset = 0U;
+    const size_t first_chunk = MENU_NFC_SCAN_LINE_MAX - 1U - 4U; /* UID: */
+    const size_t next_chunk = MENU_NFC_SCAN_LINE_MAX - 1U - 5U;  /* UID+: */
+
+    menu_nfc_format_uid_hex_(&s_scan_dump.id, hex, sizeof(hex));
+    const size_t hex_len = strlen(hex);
+    if(hex_len == 0U)
+    {
+        return;
+    }
+
+    const size_t first_len = (hex_len < first_chunk) ? hex_len : first_chunk;
+    (void)snprintf(line, sizeof(line), "UID:%.*s", (int)first_len, hex);
+    menu_nfc_scan_info_add_(line);
+    offset = first_len;
+
+    while(offset < hex_len)
+    {
+        const size_t remaining = hex_len - offset;
+        const size_t chunk = (remaining < next_chunk) ? remaining : next_chunk;
+        (void)snprintf(line, sizeof(line), "UID+:%.*s", (int)chunk, &hex[offset]);
+        menu_nfc_scan_info_add_(line);
+        offset += chunk;
+    }
 }
 
 /**
@@ -1251,14 +1312,10 @@ static bool menu_nfc_emv_try_direct_aids_(
  */
 static void menu_nfc_draw_busy_(const char* line0, const char* line1)
 {
-    menu_nfc_draw_frame_("NFC");
-    poom_arduboy_set_cursor(4, 22);
-    (void)poom_arduboy_print(line0 ? line0 : "");
-    poom_arduboy_set_cursor(4, 34);
-    (void)poom_arduboy_print(line1 ? line1 : "");
-    poom_arduboy_set_cursor(72, 56);
-    (void)poom_arduboy_print(F("B:BACK"));
-    poom_arduboy_display();
+    menu_nfc_ui_begin_("NFC");
+    poom_ui_text_draw(4, 20, line0 ? line0 : "", WHITE);
+    poom_ui_text_draw(4, 30, line1 ? line1 : "", WHITE);
+    menu_nfc_ui_finish_(NULL, NULL, "BACK", 0, 1);
 }
 
 /**
@@ -1275,11 +1332,10 @@ static void menu_nfc_draw_busy_progress_(
 {
     uint8_t fill_w = 0U;
 
-    menu_nfc_draw_frame_("NFC");
-    poom_arduboy_set_cursor(4, 20);
-    (void)poom_arduboy_print(line0 ? line0 : "");
-    poom_arduboy_set_cursor(4, 31);
-    (void)poom_arduboy_print(line1 ? line1 : "");
+    menu_nfc_ui_begin_(s_menu_nfc_payment_mode ? "PAYMENT CARD" :
+                       (s_menu_nfc_mifare_mode ? "MIFARE CLASSIC" : "NFC"));
+    poom_ui_text_draw(4, 18, line0 ? line0 : "", WHITE);
+    poom_ui_text_draw(4, 27, line1 ? line1 : "", WHITE);
 
     poom_arduboy_draw_rect(MENU_NFC_BUSY_BAR_X, MENU_NFC_BUSY_BAR_Y, MENU_NFC_BUSY_BAR_W, MENU_NFC_BUSY_BAR_H, WHITE);
     if((total > 0U) && (step > 0U))
@@ -1300,9 +1356,7 @@ static void menu_nfc_draw_busy_progress_(
         }
     }
 
-    poom_arduboy_set_cursor(72, 56);
-    (void)poom_arduboy_print(F("B:BACK"));
-    poom_arduboy_display();
+    menu_nfc_ui_finish_(NULL, NULL, "BACK", 0, 1);
 }
 
 /**
@@ -2208,7 +2262,7 @@ static void menu_nfc_amiibo_page_(bool forward)
     }
     sel = s_amiibo->list_sel;
     scroll = s_amiibo->list_scroll;
-    max_scroll = (count > VISIBLE_ROWS) ? (count - VISIBLE_ROWS) : 0;
+    max_scroll = (count > MENU_NFC_AMIIBO_VISIBLE_ROWS) ? (count - MENU_NFC_AMIIBO_VISIBLE_ROWS) : 0;
 
     if(forward)
     {
@@ -2218,9 +2272,9 @@ static void menu_nfc_amiibo_page_(bool forward)
         }
         else
         {
-            scroll += VISIBLE_ROWS;
+            scroll += MENU_NFC_AMIIBO_VISIBLE_ROWS;
             if(scroll > max_scroll) scroll = max_scroll;
-            sel += VISIBLE_ROWS;
+            sel += MENU_NFC_AMIIBO_VISIBLE_ROWS;
             if(sel > (count - 1)) sel = count - 1;
         }
     }
@@ -2232,14 +2286,14 @@ static void menu_nfc_amiibo_page_(bool forward)
         }
         else
         {
-            scroll -= VISIBLE_ROWS;
+            scroll -= MENU_NFC_AMIIBO_VISIBLE_ROWS;
             if(scroll < 0) scroll = 0;
-            sel -= VISIBLE_ROWS;
+            sel -= MENU_NFC_AMIIBO_VISIBLE_ROWS;
             if(sel < 0) sel = 0;
         }
     }
     if(sel < scroll) sel = scroll;
-    if(sel >= (scroll + VISIBLE_ROWS)) sel = scroll + VISIBLE_ROWS - 1;
+    if(sel >= (scroll + MENU_NFC_AMIIBO_VISIBLE_ROWS)) sel = scroll + MENU_NFC_AMIIBO_VISIBLE_ROWS - 1;
     if(sel > (count - 1)) sel = count - 1;
 
     s_amiibo->list_sel = (int16_t)sel;
@@ -2580,67 +2634,50 @@ static void menu_nfc_run_amiibo_scan_(void)
 
 static void menu_nfc_draw_amiibo_menu_(void)
 {
-    menu_nfc_draw_frame_("AMIIBO");
-    for(uint8_t row = 0U; row < MENU_NFC_AMIIBO_COUNT; row++)
-    {
-        const int16_t y = (int16_t)(LIST_Y0 + row * ROW_STEP);
-        const char* label = (row == MENU_NFC_AMIIBO_COPY) ? "COPY AMIIBO" :
-                            ((row == MENU_NFC_AMIIBO_USE) ? "USE AMIIBO" : "SYNC CATALOG");
-        poom_arduboy_set_cursor(4, y);
-        (void)poom_arduboy_print(label);
-        if((s_amiibo != NULL) && (row == s_amiibo->menu_sel))
-        {
-            poom_arduboy_fill_rect(0, (int16_t)(y - 1), ARDUBOY_WIDTH, ROW_HILITE_H, INVERT);
-        }
-    }
-    poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(F("A:SEL"));
-    poom_arduboy_set_cursor(72, 56);
-    (void)poom_arduboy_print(F("B:BACK"));
-    poom_arduboy_display();
+    const char *labels[MENU_NFC_AMIIBO_COUNT] = {
+        "COPY AMIIBO",
+        "USE AMIIBO",
+        "SYNC CATALOG",
+    };
+
+    menu_nfc_ui_begin_("AMIIBO");
+    const poom_ui_list_t list = {
+        .items = labels,
+        .count = MENU_NFC_AMIIBO_COUNT,
+        .selected = (s_amiibo != NULL) ? s_amiibo->menu_sel : 0U,
+        .visible_rows = MENU_NFC_AMIIBO_COUNT,
+    };
+    poom_ui_list_draw(&list);
+    menu_nfc_ui_finish_(NULL, "SELECT", "BACK", 0, 1);
 }
 
 static void menu_nfc_draw_amiibo_result_(void)
 {
     char name_line[22];
-    menu_nfc_draw_frame_("AMIIBO FOUND");
     (void)snprintf(name_line, sizeof(name_line), "%.20s",
                    (s_amiibo != NULL && s_amiibo->name[0] != '\0') ?
                    s_amiibo->name :
                    ((s_amiibo != NULL && !s_amiibo->catalog_available) ?
                     "Sync catalog first" : "Unknown Amiibo"));
-    poom_arduboy_set_cursor(3, 14);
-    (void)poom_arduboy_print(name_line);
-    poom_arduboy_set_cursor(3, 24);
-    (void)poom_arduboy_print((s_amiibo != NULL) ? s_amiibo->id_hex : "");
-    poom_arduboy_set_cursor(3, 36);
-    (void)poom_arduboy_print(F("NTAG215 / AMIIBO"));
-    poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(F("A:OPT"));
-    poom_arduboy_set_cursor(72, 56);
-    (void)poom_arduboy_print(F("B:BACK"));
-    poom_arduboy_display();
+    menu_nfc_ui_begin_("AMIIBO FOUND");
+    poom_ui_text_draw(4, 12, name_line, WHITE);
+    poom_ui_text_draw(4, 21, (s_amiibo != NULL) ? s_amiibo->id_hex : "", WHITE);
+    poom_ui_text_draw(4, 30, "NTAG215 / AMIIBO", WHITE);
+    menu_nfc_ui_finish_(NULL, "OPTIONS", "BACK", 0, 1);
 }
 
 static void menu_nfc_draw_amiibo_actions_(void)
 {
-    menu_nfc_draw_frame_("AMIIBO");
-    for(uint8_t row = 0U; row < 2U; row++)
-    {
-        const int16_t y = (int16_t)(LIST_Y0 + row * ROW_STEP);
-        poom_arduboy_set_cursor(4, y);
-        (void)poom_arduboy_print(row == 0U ? "Save copy" : "Scan again");
-        if((s_amiibo != NULL) && (row == s_amiibo->result_sel))
-        {
-            poom_arduboy_fill_rect(0, (int16_t)(y - 1), ARDUBOY_WIDTH,
-                                   ROW_HILITE_H, INVERT);
-        }
-    }
-    poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(F("A:OK"));
-    poom_arduboy_set_cursor(72, 56);
-    (void)poom_arduboy_print(F("B:BACK"));
-    poom_arduboy_display();
+    static const char *const labels[] = {"SAVE COPY", "SCAN AGAIN"};
+    menu_nfc_ui_begin_("AMIIBO");
+    const poom_ui_list_t list = {
+        .items = labels,
+        .count = 2U,
+        .selected = (s_amiibo != NULL) ? s_amiibo->result_sel : 0U,
+        .visible_rows = 2U,
+    };
+    poom_ui_list_draw(&list);
+    menu_nfc_ui_finish_(NULL, "OK", "BACK", 0, 1);
 }
 
 /**
@@ -2650,34 +2687,36 @@ static void menu_nfc_draw_amiibo_actions_(void)
  */
 static void menu_nfc_draw_main_(void)
 {
-    menu_nfc_draw_frame_("NFC");
-
-    const int first = ((int)s_opt >= 4) ? 1 : 0;
-    for (int visible = 0; visible < 4; visible++)
+    const char *labels[MENU_NFC_OPT_COUNT];
+    for(size_t i = 0U; i < MENU_NFC_OPT_COUNT; i++)
     {
-        const int row = first + visible;
-        if(row >= (int)MENU_NFC_OPT_COUNT)
-        {
-            break;
-        }
-        const int16_t y = (int16_t)(MAIN_LIST_Y0 + (int16_t)visible * MAIN_ROW_STEP);
-        const char *label = menu_nfc_main_option_label_((menu_nfc_opt_t)row);
-
-        poom_arduboy_set_cursor(4, y);
-        (void)poom_arduboy_print(label);
-
-        if (row == (int)s_opt)
-        {
-            poom_arduboy_fill_rect(0, (int16_t)(y - 1), ARDUBOY_WIDTH, MAIN_ROW_HILITE_H, INVERT);
-        }
+        labels[i] = menu_nfc_main_option_label_((menu_nfc_opt_t)i);
     }
 
-    poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(F("A:SEL"));
-    poom_arduboy_set_cursor(72, 56);
-    (void)poom_arduboy_print(F("B:EXIT"));
+    menu_nfc_ui_begin_("NFC");
+    const poom_ui_list_t list = {
+        .items = labels,
+        .count = MENU_NFC_OPT_COUNT,
+        .selected = s_opt,
+        .visible_rows = 5U,
+    };
+    poom_ui_list_draw(&list);
+    menu_nfc_ui_finish_("CHOOSE", "SELECT", "EXIT", 0, 1);
+}
 
-    poom_arduboy_display();
+static void menu_nfc_draw_mifare_menu_(void)
+{
+    static const char *const labels[] = {"READ CARD", "RESTORE MFC"};
+    const poom_ui_list_t list = {
+        .items = labels,
+        .count = sizeof(labels) / sizeof(labels[0]),
+        .selected = s_menu_nfc_mifare_menu_sel,
+        .visible_rows = 2U,
+    };
+
+    menu_nfc_ui_begin_("MIFARE CLASSIC");
+    poom_ui_list_draw(&list);
+    menu_nfc_ui_finish_(NULL, "SELECT", "BACK", 0, 1);
 }
 
 /**
@@ -2687,15 +2726,25 @@ static void menu_nfc_draw_main_(void)
  */
 static void menu_nfc_draw_scanning_(void)
 {
-    menu_nfc_draw_frame_("NFC");
+    menu_nfc_ui_begin_(s_menu_nfc_payment_mode ? "PAYMENT CARD" :
+                       (s_menu_nfc_mifare_mode ? "MIFARE CLASSIC" : "NFC"));
+    poom_ui_text_draw(38, 27, "SCANNING", WHITE);
+    menu_nfc_ui_finish_(NULL, NULL, "BACK", 0, 1);
+}
 
-    poom_arduboy_set_cursor(18, 30);
-    (void)poom_arduboy_print(F("Scanning..."));
+/* NFC reader stand-by screen.  The reference artwork is intentionally drawn
+ * with primitives at the native 128x64 resolution: this keeps the screen in
+ * flash/code instead of allocating a large scaled bitmap in RAM. */
+static void menu_nfc_draw_scan_ready_(void)
+{
+    menu_nfc_ui_begin_(s_menu_nfc_payment_mode ? "PAYMENT CARD" :
+                       (s_menu_nfc_mifare_mode ? "MIFARE CLASSIC" : "NFC READER"));
 
-    poom_arduboy_set_cursor(72, 56);
-    (void)poom_arduboy_print(F("B:BACK"));
-
-    poom_arduboy_display();
+    /* Keep the shared header/footer. The art is centered in the content area. */
+    const unsigned frame =
+        (unsigned)(xTaskGetTickCount() / pdMS_TO_TICKS(MENU_NFC_UI_POLL_MS));
+    menu_nfc_card_art_draw(36, 10, frame);
+    menu_nfc_ui_finish_(NULL, "START", "BACK", 0, 1);
 }
 
 /**
@@ -2705,25 +2754,50 @@ static void menu_nfc_draw_scanning_(void)
  * @param[in] show_down Parameter passed to the helper.
  * @return void
  */
-static void menu_nfc_draw_scan_footer_(bool show_up, bool show_down)
+static void menu_nfc_draw_scan_footer_(bool show_up, bool show_down,
+                                       uint8_t page, uint8_t pages)
 {
     const bool save_direct =
         (s_scan_meta != NULL) && (s_scan_meta->kind == MENU_NFC_SCAN_KIND_EMV);
+    const bool has_scroll = show_up || show_down;
+    menu_nfc_ui_finish_(has_scroll ? "SCROLL" : NULL,
+                        save_direct ? "SAVE" : "OPTIONS",
+                        "BACK", page, pages);
+}
 
-    poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(save_direct ? F("A:SAVE") : F("A:OPT"));
+static void menu_nfc_draw_scan_scrollbar_(uint8_t scroll, uint8_t total, uint8_t visible)
+{
+    const int16_t track_x = 123;
+    const int16_t track_y = 10;
+    const int16_t track_h = 42;
+    int16_t thumb_h;
+    int16_t thumb_y;
+    int16_t travel;
 
-    if(show_up)
+    if((visible == 0U) || (total <= visible))
     {
-        poom_arduboy_fill_triangle(51, 55, 47, 60, 55, 60, WHITE);
-    }
-    if(show_down)
-    {
-        poom_arduboy_fill_triangle(59, 55, 67, 55, 63, 60, WHITE);
+        return;
     }
 
-    poom_arduboy_set_cursor(72, 56);
-    (void)poom_arduboy_print(F("B:BACK"));
+    thumb_h = (int16_t)(((int32_t)track_h * visible) / total);
+    if(thumb_h < 5)
+    {
+        thumb_h = 5;
+    }
+    if(thumb_h > track_h)
+    {
+        thumb_h = track_h;
+    }
+    travel = (int16_t)(track_h - thumb_h);
+    thumb_y = track_y;
+    if(total > visible)
+    {
+        thumb_y = (int16_t)(track_y +
+                            ((int32_t)travel * scroll) / (total - visible));
+    }
+
+    poom_arduboy_draw_rect(track_x, track_y, 4, track_h, WHITE);
+    poom_arduboy_fill_rect(track_x, thumb_y, 4, thumb_h, WHITE);
 }
 
 /**
@@ -2756,7 +2830,6 @@ static const char* menu_nfc_scan_action_label_(menu_nfc_scan_action_t action)
         case MENU_NFC_SCAN_ACT_READ_CARD:     return "Unlock";
         case MENU_NFC_SCAN_ACT_READ_AGAIN:    return "Unlock again";
         case MENU_NFC_SCAN_ACT_READ_FULL:     return "Read full";
-        case MENU_NFC_SCAN_ACT_CHECK_PAYMENT: return "Check payment";
         case MENU_NFC_SCAN_ACT_SAVE_DUMP:     return "Save dump";
         case MENU_NFC_SCAN_ACT_SAVE_SUMMARY:  return "Save summary";
         case MENU_NFC_SCAN_ACT_SAVE_ID:       return "Save ID";
@@ -2775,20 +2848,14 @@ static const char* menu_nfc_scan_action_label_(menu_nfc_scan_action_t action)
  */
 static void menu_nfc_scan_info_add_identity_(const char* type_line)
 {
-    char hex[POOM_NFC_CARD_UID_MAX * 2U + 1U];
-    char line[22];
+    char line[MENU_NFC_SCAN_LINE_MAX];
 
     if(type_line != NULL)
     {
         menu_nfc_scan_info_add_(type_line);
     }
 
-    menu_nfc_format_uid_hex_(&s_scan_dump.id, hex, sizeof(hex));
-    if(hex[0] != '\0')
-    {
-        (void)snprintf(line, sizeof(line), "UID:%.17s", hex);
-        menu_nfc_scan_info_add_(line);
-    }
+    menu_nfc_scan_info_add_uid_();
 
     if((s_scan_dump.id.flags & POOM_NFC_CARD_FLAG_ATQA_SET) != 0U)
     {
@@ -2825,9 +2892,6 @@ static void menu_nfc_scan_actions_rebuild_(void)
 {
     const bool can_emulate = s_scan_dump_valid && menu_nfc_emu_supported_(&s_scan_dump.id);
     const bool has_dump = s_scan_dump_valid && (s_scan_dump.read_mode == POOM_NFC_DUMP_READ_FULL) && s_scan_dump.read_ok;
-    const bool has_extra_info =
-        (s_scan_meta != NULL) && (s_scan_meta->info_count > MENU_NFC_SCAN_SUMMARY_LINES);
-
     menu_nfc_scan_actions_reset_();
     if(s_scan_meta == NULL)
     {
@@ -2855,11 +2919,11 @@ static void menu_nfc_scan_actions_rebuild_(void)
             break;
 
         case MENU_NFC_SCAN_KIND_MIFARE_BASIC:
-            menu_nfc_scan_action_add_(MENU_NFC_SCAN_ACT_READ_CARD);
-            if(has_extra_info)
+            if(s_menu_nfc_mifare_mode)
             {
-                menu_nfc_scan_action_add_(MENU_NFC_SCAN_ACT_CARD_INFO);
+                menu_nfc_scan_action_add_(MENU_NFC_SCAN_ACT_READ_CARD);
             }
+            menu_nfc_scan_action_add_(MENU_NFC_SCAN_ACT_CARD_INFO);
             menu_nfc_scan_action_add_(MENU_NFC_SCAN_ACT_SAVE_ID);
             menu_nfc_scan_action_add_(MENU_NFC_SCAN_ACT_SCAN_AGAIN);
             break;
@@ -2870,7 +2934,7 @@ static void menu_nfc_scan_actions_rebuild_(void)
             break;
 
         case MENU_NFC_SCAN_KIND_ISODEP:
-            menu_nfc_scan_action_add_(MENU_NFC_SCAN_ACT_CHECK_PAYMENT);
+            menu_nfc_scan_action_add_(MENU_NFC_SCAN_ACT_CARD_INFO);
             menu_nfc_scan_action_add_(MENU_NFC_SCAN_ACT_SAVE_ID);
             menu_nfc_scan_action_add_(MENU_NFC_SCAN_ACT_SCAN_AGAIN);
             break;
@@ -2900,7 +2964,8 @@ static void menu_nfc_scan_actions_rebuild_(void)
 static void menu_nfc_prepare_t2t_scan_view_(void)
 {
     char uid_compact[22];
-    char line[22];
+    char line[MENU_NFC_SCAN_LINE_MAX];
+    char version_hex[24];
     uint16_t user_bytes = 0U;
     uint16_t total_bytes = 0U;
     const bool has_user_bytes = poom_nfc_dump_get_t2t_user_bytes(&s_scan_dump, &user_bytes);
@@ -2938,6 +3003,11 @@ static void menu_nfc_prepare_t2t_scan_view_(void)
     }
 
     menu_nfc_scan_info_add_identity_(s_scan_meta->summary_lines[0]);
+    (void)snprintf(line,
+                   sizeof(line),
+                   "Product:%s",
+                   poom_nfc_t2t_product_to_str(poom_nfc_dump_guess_t2t_product(&s_scan_dump)));
+    menu_nfc_scan_info_add_(line);
     (void)snprintf(line, sizeof(line), "Mfr:%s", menu_nfc_mfr_abbr_(&s_scan_dump));
     menu_nfc_scan_info_add_(line);
     (void)snprintf(line, sizeof(line), "Read:%s", menu_nfc_scan_mode_str_(&s_scan_dump));
@@ -2948,6 +3018,56 @@ static void menu_nfc_prepare_t2t_scan_view_(void)
     {
         (void)snprintf(line, sizeof(line), "Mem:%u/%u", (unsigned)user_bytes, (unsigned)total_bytes);
         menu_nfc_scan_info_add_(line);
+    }
+    if(s_scan_dump.has_version_bytes)
+    {
+        menu_nfc_format_hex_compact_(s_scan_dump.version_bytes,
+                                     sizeof(s_scan_dump.version_bytes),
+                                     version_hex,
+                                     sizeof(version_hex));
+        (void)snprintf(line, sizeof(line), "Version:%.20s", version_hex);
+        menu_nfc_scan_info_add_(line);
+    }
+    if(s_scan_dump.pages_total > 0U)
+    {
+        (void)snprintf(line,
+                       sizeof(line),
+                       "Pages:%u/%u",
+                       (unsigned)s_scan_dump.pages_read,
+                       (unsigned)s_scan_dump.pages_total);
+        menu_nfc_scan_info_add_(line);
+    }
+    if((s_scan_dump.read_mode == POOM_NFC_DUMP_READ_FULL) &&
+       (s_scan_dump.user_mem_end_page >= s_scan_dump.user_mem_start_page))
+    {
+        (void)snprintf(line,
+                       sizeof(line),
+                       "User:%u-%u",
+                       (unsigned)s_scan_dump.user_mem_start_page,
+                       (unsigned)s_scan_dump.user_mem_end_page);
+        menu_nfc_scan_info_add_(line);
+    }
+    if(s_scan_dump.lock_bytes_page > 0U)
+    {
+        (void)snprintf(line, sizeof(line), "Lock page:%u", (unsigned)s_scan_dump.lock_bytes_page);
+        menu_nfc_scan_info_add_(line);
+    }
+    if(s_scan_dump.config_start_page > 0U)
+    {
+        (void)snprintf(line, sizeof(line), "Config page:%u", (unsigned)s_scan_dump.config_start_page);
+        menu_nfc_scan_info_add_(line);
+    }
+    if(s_scan_dump.dynamic_lock_bytes_page > 0U)
+    {
+        (void)snprintf(line,
+                       sizeof(line),
+                       "Dyn lock:%u",
+                       (unsigned)s_scan_dump.dynamic_lock_bytes_page);
+        menu_nfc_scan_info_add_(line);
+    }
+    if(s_scan_dump.read_mode == POOM_NFC_DUMP_READ_FULL)
+    {
+        menu_nfc_scan_info_add_(s_scan_dump.has_signature ? "Signature:YES" : "Signature:NO");
     }
 
     menu_nfc_scan_actions_rebuild_();
@@ -3003,7 +3123,7 @@ static bool menu_nfc_read_t2t_full_(void)
 static void menu_nfc_prepare_mifare_basic_scan_view_(nfc_card_type_t card_type)
 {
     char uid_compact[22];
-    char line[22];
+    char line[MENU_NFC_SCAN_LINE_MAX];
 
     if(s_scan_meta == NULL)
     {
@@ -3057,19 +3177,13 @@ static void menu_nfc_prepare_mifare_basic_scan_view_(nfc_card_type_t card_type)
                        menu_nfc_scan_mode_str_(&s_scan_dump));
     }
 
-    for(uint8_t i = 0U; i < MENU_NFC_SCAN_SUMMARY_LINES; i++)
-    {
-        if(s_scan_meta->summary_lines[i][0] != '\0')
-        {
-            menu_nfc_scan_info_add_(s_scan_meta->summary_lines[i]);
-        }
-    }
-    if(((s_scan_dump.id.flags & POOM_NFC_CARD_FLAG_ATQA_SET) == 0U) ||
-       ((s_scan_dump.id.flags & POOM_NFC_CARD_FLAG_SAK_SET) == 0U))
-    {
-        (void)snprintf(line, sizeof(line), "Type:%s", menu_nfc_scan_card_short_(&s_scan_dump));
-        menu_nfc_scan_info_add_(line);
-    }
+    menu_nfc_scan_info_add_identity_(s_scan_meta->summary_lines[0]);
+    (void)snprintf(line, sizeof(line), "Type:%s", nfc_ident_card_type_to_str(card_type));
+    menu_nfc_scan_info_add_(line);
+    (void)snprintf(line, sizeof(line), "Mfr:%s", menu_nfc_mfr_abbr_(&s_scan_dump));
+    menu_nfc_scan_info_add_(line);
+    (void)snprintf(line, sizeof(line), "Mode:%s", menu_nfc_scan_mode_str_(&s_scan_dump));
+    menu_nfc_scan_info_add_(line);
     menu_nfc_scan_actions_rebuild_();
 }
 
@@ -3081,7 +3195,8 @@ static void menu_nfc_prepare_mifare_basic_scan_view_(nfc_card_type_t card_type)
 static void menu_nfc_prepare_isodep_scan_view_(void)
 {
     char uid_compact[22];
-    char line[22];
+    char line[MENU_NFC_SCAN_LINE_MAX];
+    const nfc_card_type_t card_type = menu_nfc_scan_type_from_dump_(&s_scan_dump);
 
     if(s_scan_meta == NULL)
     {
@@ -3119,16 +3234,12 @@ static void menu_nfc_prepare_isodep_scan_view_(void)
         menu_nfc_line_copy_("Read:ID", s_scan_meta->summary_lines[2]);
     }
 
-    if(((s_scan_dump.id.flags & POOM_NFC_CARD_FLAG_SAK_SET) == 0U) &&
-       ((s_scan_dump.id.flags & POOM_NFC_CARD_FLAG_ATQA_SET) != 0U))
-    {
-        (void)snprintf(line,
-                       sizeof(line),
-                       "ATQA:%02X %02X",
-                       (unsigned)s_scan_dump.id.atqa[0],
-                       (unsigned)s_scan_dump.id.atqa[1]);
-        menu_nfc_scan_info_add_(line);
-    }
+    menu_nfc_scan_info_add_identity_(s_scan_meta->summary_lines[0]);
+    (void)snprintf(line, sizeof(line), "Type:%s", nfc_ident_card_type_to_str(card_type));
+    menu_nfc_scan_info_add_(line);
+    (void)snprintf(line, sizeof(line), "Mfr:%s", menu_nfc_mfr_abbr_(&s_scan_dump));
+    menu_nfc_scan_info_add_(line);
+    menu_nfc_scan_info_add_("Protocol:ISO-DEP");
     menu_nfc_scan_actions_rebuild_();
 }
 
@@ -3166,7 +3277,7 @@ static void menu_nfc_prepare_basic_scan_view_(nfc_card_type_t card_type)
 static void menu_nfc_prepare_generic_scan_view_(void)
 {
     char uid_compact[22];
-    char line[22];
+    char line[MENU_NFC_SCAN_LINE_MAX];
     uint16_t user_bytes = 0U;
     uint16_t total_bytes = 0U;
     const bool has_user_bytes = poom_nfc_dump_get_t2t_user_bytes(&s_scan_dump, &user_bytes);
@@ -3211,6 +3322,13 @@ static void menu_nfc_prepare_generic_scan_view_(void)
     }
 
     menu_nfc_scan_info_add_identity_(s_scan_meta->summary_lines[0]);
+    (void)snprintf(line,
+                   sizeof(line),
+                   "Type:%s",
+                   nfc_ident_card_type_to_str(menu_nfc_scan_type_from_dump_(&s_scan_dump)));
+    menu_nfc_scan_info_add_(line);
+    (void)snprintf(line, sizeof(line), "Mfr:%s", menu_nfc_mfr_abbr_(&s_scan_dump));
+    menu_nfc_scan_info_add_(line);
     (void)snprintf(line, sizeof(line), "Read:%s", menu_nfc_scan_mode_str_(&s_scan_dump));
     menu_nfc_scan_info_add_(line);
     menu_nfc_scan_info_add_(s_scan_meta->summary_lines[2]);
@@ -3223,14 +3341,43 @@ static void menu_nfc_prepare_generic_scan_view_(void)
  * @param[in] card_type Parameter passed to the helper.
  * @return bool
  */
+static void menu_nfc_mifare_key_add_unique_(const uint8_t key[MENU_NFC_MIFARE_KEY_SIZE],
+                                            uint8_t keys[MENU_NFC_MIFARE_DISPLAY_KEYS][MENU_NFC_MIFARE_KEY_SIZE],
+                                            uint8_t* count)
+{
+    if((key == NULL) || (keys == NULL) || (count == NULL))
+    {
+        return;
+    }
+
+    for(uint8_t i = 0U; i < *count; i++)
+    {
+        if(memcmp(keys[i], key, MENU_NFC_MIFARE_KEY_SIZE) == 0)
+        {
+            return;
+        }
+    }
+
+    if(*count < MENU_NFC_MIFARE_DISPLAY_KEYS)
+    {
+        (void)memcpy(keys[*count], key, MENU_NFC_MIFARE_KEY_SIZE);
+        (*count)++;
+    }
+}
+
 static bool menu_nfc_prepare_mifare_scan_view_(nfc_card_type_t card_type)
 {
     uint8_t sectors;
     uint8_t found_a = 0U;
     uint8_t found_b = 0U;
     uint8_t unlocked_sectors = 0U;
-    char uid_hex[POOM_NFC_CARD_UID_MAX * 2U + 1U];
-    char line[22];
+    uint16_t unlocked_blocks = 0U;
+    uint16_t total_blocks = 0U;
+    uint8_t unique_a = 0U;
+    uint8_t unique_b = 0U;
+    uint8_t keys_a[MENU_NFC_MIFARE_DISPLAY_KEYS][MENU_NFC_MIFARE_KEY_SIZE] = {{0}};
+    uint8_t keys_b[MENU_NFC_MIFARE_DISPLAY_KEYS][MENU_NFC_MIFARE_KEY_SIZE] = {{0}};
+    char line[MENU_NFC_SCAN_LINE_MAX];
 
     if(s_menu_nfc_scan_cancel_requested || !s_menu_nfc_active ||
        s_menu_nfc_exit_requested)
@@ -3238,7 +3385,7 @@ static bool menu_nfc_prepare_mifare_scan_view_(nfc_card_type_t card_type)
         return false;
     }
 
-    menu_nfc_draw_busy_progress_("READING MIFARE", "Linking...", 1U, 2U);
+    menu_nfc_draw_busy_progress_("READING MIFARE", "Linking...", 1U, 3U);
     MENU_NFC_TRACE("mifare start type=%s", nfc_ident_card_type_to_str(card_type));
 
     if(!poom_nfc_controller_connect())
@@ -3262,7 +3409,7 @@ static bool menu_nfc_prepare_mifare_scan_view_(nfc_card_type_t card_type)
         return false;
     }
 
-    menu_nfc_draw_busy_progress_("READING MIFARE", "Unlocking...", 2U, 2U);
+    menu_nfc_draw_busy_progress_("READING MIFARE", "Unlocking keys...", 2U, 3U);
     (void)poom_mifare_classic_discover_default_keys_cancelable(
         true, menu_nfc_mifare_cancel_requested_, NULL);
     if(s_menu_nfc_scan_cancel_requested || !s_menu_nfc_active ||
@@ -3280,15 +3427,30 @@ static bool menu_nfc_prepare_mifare_scan_view_(nfc_card_type_t card_type)
         {
             found_a++;
             has_key = true;
+            menu_nfc_mifare_key_add_unique_(key, keys_a, &unique_a);
         }
         if(poom_mifare_classic_get_sector_key(s, POOM_MIFARE_KEY_B, key))
         {
             found_b++;
             has_key = true;
+            menu_nfc_mifare_key_add_unique_(key, keys_b, &unique_b);
         }
         if(has_key)
         {
             unlocked_sectors++;
+        }
+    }
+    total_blocks = (uint16_t)(poom_mifare_classic_get_max_block() + 1U);
+    menu_nfc_draw_busy_progress_("READING MIFARE", "Counting blocks...", 3U, 3U);
+    for(uint16_t block = 0U; block < total_blocks; block++)
+    {
+        const int sector = poom_mifare_classic_sector_for_block((uint8_t)block);
+        uint8_t key[MENU_NFC_MIFARE_KEY_SIZE];
+        if((sector >= 0) &&
+           (poom_mifare_classic_get_sector_key((uint8_t)sector, POOM_MIFARE_KEY_A, key) ||
+            poom_mifare_classic_get_sector_key((uint8_t)sector, POOM_MIFARE_KEY_B, key)))
+        {
+            unlocked_blocks++;
         }
     }
     MENU_NFC_TRACE(
@@ -3318,15 +3480,62 @@ static bool menu_nfc_prepare_mifare_scan_view_(nfc_card_type_t card_type)
     (void)snprintf(
         s_scan_meta->summary_lines[2],
         sizeof(s_scan_meta->summary_lines[2]),
-        "Keys:%uA %uB",
-        (unsigned)found_a,
-        (unsigned)found_b);
+        "Blocks:%u/%u",
+        (unsigned)unlocked_blocks,
+        (unsigned)total_blocks);
 
-    menu_nfc_format_uid_hex_(&s_scan_dump.id, uid_hex, sizeof(uid_hex));
-    (void)snprintf(line, sizeof(line), "UID :%.16s", uid_hex);
+    menu_nfc_scan_info_add_uid_();
+    (void)snprintf(line, sizeof(line), "Card:%s", menu_nfc_scan_card_short_(&s_scan_dump));
     menu_nfc_scan_info_add_(line);
-    (void)snprintf(line, sizeof(line), "Type:%s", menu_nfc_scan_card_short_(&s_scan_dump));
+    (void)snprintf(line, sizeof(line), "Type:%s", nfc_ident_card_type_to_str(card_type));
     menu_nfc_scan_info_add_(line);
+    (void)snprintf(line, sizeof(line), "Mfr:%s", menu_nfc_mfr_abbr_(&s_scan_dump));
+    menu_nfc_scan_info_add_(line);
+    (void)snprintf(line,
+                   sizeof(line),
+                   "Blocks:%u/%u",
+                   (unsigned)unlocked_blocks,
+                   (unsigned)total_blocks);
+    menu_nfc_scan_info_add_(line);
+    (void)snprintf(line,
+                   sizeof(line),
+                   "Sectors:%u",
+                   (unsigned)poom_mifare_classic_get_sector_count());
+    menu_nfc_scan_info_add_(line);
+    (void)snprintf(line,
+                   sizeof(line),
+                   "Keys:%uA %uB",
+                   (unsigned)found_a,
+                   (unsigned)found_b);
+    menu_nfc_scan_info_add_(line);
+    for(uint8_t i = 0U; i < unique_a; i++)
+    {
+        (void)snprintf(line,
+                       sizeof(line),
+                       "KeyA%u:%02X%02X%02X%02X%02X%02X",
+                       (unsigned)(i + 1U),
+                       (unsigned)keys_a[i][0],
+                       (unsigned)keys_a[i][1],
+                       (unsigned)keys_a[i][2],
+                       (unsigned)keys_a[i][3],
+                       (unsigned)keys_a[i][4],
+                       (unsigned)keys_a[i][5]);
+        menu_nfc_scan_info_add_(line);
+    }
+    for(uint8_t i = 0U; i < unique_b; i++)
+    {
+        (void)snprintf(line,
+                       sizeof(line),
+                       "KeyB%u:%02X%02X%02X%02X%02X%02X",
+                       (unsigned)(i + 1U),
+                       (unsigned)keys_b[i][0],
+                       (unsigned)keys_b[i][1],
+                       (unsigned)keys_b[i][2],
+                       (unsigned)keys_b[i][3],
+                       (unsigned)keys_b[i][4],
+                       (unsigned)keys_b[i][5]);
+        menu_nfc_scan_info_add_(line);
+    }
     if(((s_scan_dump.id.flags & POOM_NFC_CARD_FLAG_ATQA_SET) != 0U) &&
        ((s_scan_dump.id.flags & POOM_NFC_CARD_FLAG_SAK_SET) != 0U))
     {
@@ -3341,6 +3550,75 @@ static bool menu_nfc_prepare_mifare_scan_view_(nfc_card_type_t card_type)
     }
     menu_nfc_scan_actions_rebuild_();
     return true;
+}
+
+static void menu_nfc_emv_add_recent_transaction_lines_(const poom_nfc_emv_card_t* card)
+{
+    char line[MENU_NFC_SCAN_LINE_MAX];
+    const size_t max_recent = 8U;
+    size_t first = 0U;
+
+    if((card == NULL) || (card->transaction_count == 0U))
+    {
+        return;
+    }
+
+    if(card->transaction_count > max_recent)
+    {
+        first = card->transaction_count - max_recent;
+    }
+
+    for(size_t i = card->transaction_count; i > first; i--)
+    {
+        const size_t index = i - 1U;
+        const poom_nfc_emv_transaction_t* transaction = &card->transactions[index];
+
+        if(transaction->has_atc)
+        {
+            (void)snprintf(line, sizeof(line), "TX%u ATC:%u", (unsigned)(index + 1U),
+                           (unsigned)transaction->atc);
+        }
+        else
+        {
+            (void)snprintf(line, sizeof(line), "TX%u", (unsigned)(index + 1U));
+        }
+        menu_nfc_scan_info_add_(line);
+
+        if(transaction->has_amount)
+        {
+            (void)snprintf(line,
+                           sizeof(line),
+                           "  AMT:%llu",
+                           (unsigned long long)transaction->amount);
+            menu_nfc_scan_info_add_(line);
+        }
+        if(transaction->has_date || transaction->has_time)
+        {
+            (void)snprintf(line,
+                           sizeof(line),
+                           "  D:%s%02X%02X%02X T:%s%02X%02X%02X",
+                           transaction->has_date ? "" : "----",
+                           transaction->has_date ? transaction->date[0] : 0U,
+                           transaction->has_date ? transaction->date[1] : 0U,
+                           transaction->has_date ? transaction->date[2] : 0U,
+                           transaction->has_time ? "" : "------",
+                           transaction->has_time ? transaction->time[0] : 0U,
+                           transaction->has_time ? transaction->time[1] : 0U,
+                           transaction->has_time ? transaction->time[2] : 0U);
+            menu_nfc_scan_info_add_(line);
+        }
+        if(transaction->has_country_code || transaction->has_currency_code)
+        {
+            (void)snprintf(line,
+                           sizeof(line),
+                           "  CC:%s%04X CY:%s%04X",
+                           transaction->has_country_code ? "" : "----",
+                           transaction->has_country_code ? transaction->country_code : 0U,
+                           transaction->has_currency_code ? "" : "----",
+                           transaction->has_currency_code ? transaction->currency_code : 0U);
+            menu_nfc_scan_info_add_(line);
+        }
+    }
 }
 
 /**
@@ -3637,6 +3915,12 @@ static bool menu_nfc_prepare_emv_scan_view_connected_(
         const poom_nfc_emv_card_t* card = s_scan_meta->emv_data;
         (void)snprintf(line, sizeof(line), "Scheme:%s", poom_nfc_emv_scheme_str(card->scheme));
         menu_nfc_scan_info_add_(line);
+        if(card->transaction_count > 0U)
+        {
+            (void)snprintf(line, sizeof(line), "Tx log:%u", (unsigned)card->transaction_count);
+            menu_nfc_scan_info_add_(line);
+            menu_nfc_emv_add_recent_transaction_lines_(card);
+        }
         if(card->scheme == POOM_NFC_EMV_SCHEME_VISA)
         {
             menu_nfc_scan_info_add_("Kernel:K3 expected");
@@ -3886,14 +4170,14 @@ static bool menu_nfc_prepare_emv_scan_view_connected_(
                 line, sizeof(line), "ATC:%u", (unsigned)card->application_transaction_counter);
             menu_nfc_scan_info_add_(line);
         }
+        if(card->has_last_online_atc)
+        {
+            (void)snprintf(line, sizeof(line), "Last ATC:%u", (unsigned)card->last_online_atc);
+            menu_nfc_scan_info_add_(line);
+        }
         if(card->has_pin_try_counter)
         {
             (void)snprintf(line, sizeof(line), "PIN tries:%u", (unsigned)card->pin_try_counter);
-            menu_nfc_scan_info_add_(line);
-        }
-        if(card->transaction_count > 0U)
-        {
-            (void)snprintf(line, sizeof(line), "Tx log:%u", (unsigned)card->transaction_count);
             menu_nfc_scan_info_add_(line);
         }
         if(card->fallback_record_sweep_used)
@@ -4041,7 +4325,8 @@ static menu_nfc_state_t menu_nfc_scan_primary_state_(void)
  */
 static bool menu_nfc_scan_use_combined_info_(void)
 {
-    return menu_nfc_scan_primary_state_() == MENU_NFC_STATE_SCAN_INFO;
+    return (menu_nfc_scan_primary_state_() == MENU_NFC_STATE_SCAN_INFO) &&
+           ((s_scan_meta == NULL) || (s_scan_meta->kind != MENU_NFC_SCAN_KIND_ISODEP));
 }
 
 /**
@@ -4201,19 +4486,6 @@ static void menu_nfc_scan_run_action_(menu_nfc_scan_action_t action)
             break;
         }
 
-        case MENU_NFC_SCAN_ACT_CHECK_PAYMENT:
-            if(!menu_nfc_prepare_emv_scan_view_())
-            {
-                menu_nfc_set_info_return_("Check failed", "Hold card near", MENU_NFC_STATE_SCAN_ACTIONS);
-                return;
-            }
-            if(s_state != MENU_NFC_STATE_EMV_APP_SELECT)
-            {
-                s_state = menu_nfc_scan_primary_state_();
-            }
-            menu_nfc_request_redraw_();
-            break;
-
         case MENU_NFC_SCAN_ACT_SAVE_DUMP:
         case MENU_NFC_SCAN_ACT_SAVE_SUMMARY:
             menu_nfc_scan_save_to_sd_();
@@ -4233,8 +4505,7 @@ static void menu_nfc_scan_run_action_(menu_nfc_scan_action_t action)
 
         case MENU_NFC_SCAN_ACT_SCAN_AGAIN:
             s_menu_nfc_scan_cancel_requested = false;
-            s_menu_nfc_scan_requested = true;
-            s_state = MENU_NFC_STATE_SCAN_SCANNING;
+            s_state = MENU_NFC_STATE_SCAN_READY;
             menu_nfc_request_redraw_();
             break;
 
@@ -4403,28 +4674,33 @@ static bool menu_nfc_dump_has_ndef_(const poom_nfc_dump_t *dump)
  */
 static void menu_nfc_draw_scan_result_(void)
 {
-    menu_nfc_draw_frame_("NFC");
+    const uint8_t total = menu_nfc_scan_total_info_lines_();
+
+    menu_nfc_ui_begin_(s_menu_nfc_mifare_mode ? "MIFARE CLASSIC" : "NFC");
 
     if((s_scan_meta == NULL) ||
        ((s_scan_meta->summary_lines[0][0] == '\0') &&
         (!s_scan_dump_valid || !poom_nfc_card_id_is_valid(&s_scan_dump.id))))
     {
-        poom_arduboy_set_cursor(6, 30);
-        (void)poom_arduboy_print(F("No tag / invalid"));
-
-        poom_arduboy_set_cursor(0, 56);
-        (void)poom_arduboy_print(F("B:BACK"));
-        poom_arduboy_display();
+        poom_ui_text_draw(28, 27, "NO TAG / INVALID", WHITE);
+        menu_nfc_ui_finish_(NULL, NULL, "BACK", 0, 1);
         return;
     }
-    for(uint8_t i = 0U; i < MENU_NFC_SCAN_SUMMARY_LINES; i++)
+    for(uint8_t i = 0U; i < MENU_NFC_SCAN_RESULT_VISIBLE_LINES; i++)
     {
-        poom_arduboy_set_cursor(4, (int16_t)(MENU_NFC_INFO_Y0 + (int16_t)i * MENU_NFC_INFO_STEP));
-        (void)poom_arduboy_print(s_scan_meta->summary_lines[i]);
+        if(i >= total)
+        {
+            break;
+        }
+        poom_ui_text_draw(4, (int16_t)(11 + (int16_t)i * 8),
+                          menu_nfc_scan_info_line_at_(i), WHITE);
     }
 
-    menu_nfc_draw_scan_footer_(false, s_scan_meta->info_count > MENU_NFC_SCAN_SUMMARY_LINES);
-    poom_arduboy_display();
+    menu_nfc_draw_scan_scrollbar_(0U, total, MENU_NFC_SCAN_RESULT_VISIBLE_LINES);
+    menu_nfc_draw_scan_footer_(false,
+                               total > MENU_NFC_SCAN_RESULT_VISIBLE_LINES,
+                               0U,
+                               1U);
 }
 
 /**
@@ -4437,14 +4713,12 @@ static void menu_nfc_draw_scan_info_(void)
     uint8_t scroll = 0U;
     uint8_t total = 0U;
 
-    menu_nfc_draw_frame_("NFC");
+    menu_nfc_ui_begin_(s_menu_nfc_mifare_mode ? "MIFARE CLASSIC" : "NFC DETAILS");
 
     if(s_scan_meta == NULL)
     {
-        poom_arduboy_set_cursor(6, 30);
-        (void)poom_arduboy_print(F("No scan detail"));
-        menu_nfc_draw_scan_footer_(false, false);
-        poom_arduboy_display();
+        poom_ui_text_draw(31, 27, "NO SCAN DETAIL", WHITE);
+        menu_nfc_ui_finish_(NULL, NULL, "BACK", 0, 1);
         return;
     }
 
@@ -4469,13 +4743,18 @@ static void menu_nfc_draw_scan_info_(void)
             break;
         }
 
-        poom_arduboy_set_cursor(4, (int16_t)(MENU_NFC_INFO_Y0 + (int16_t)row * MENU_NFC_INFO_STEP));
-        (void)poom_arduboy_print(menu_nfc_scan_info_line_at_(idx));
+        poom_ui_text_draw(4, (int16_t)(11 + (int16_t)row * 8),
+                          menu_nfc_scan_info_line_at_(idx), WHITE);
     }
 
+    menu_nfc_draw_scan_scrollbar_(scroll, total, MENU_NFC_SCAN_INFO_VISIBLE_LINES);
+    const uint8_t pages = (total > MENU_NFC_SCAN_INFO_VISIBLE_LINES) ?
+                          (uint8_t)(total - MENU_NFC_SCAN_INFO_VISIBLE_LINES + 1U) : 1U;
     menu_nfc_draw_scan_footer_(
-        scroll > 0U, (uint8_t)(scroll + MENU_NFC_SCAN_INFO_VISIBLE_LINES) < total);
-    poom_arduboy_display();
+        scroll > 0U,
+        (uint8_t)(scroll + MENU_NFC_SCAN_INFO_VISIBLE_LINES) < total,
+        scroll,
+        pages);
 }
 
 /**
@@ -4485,93 +4764,60 @@ static void menu_nfc_draw_scan_info_(void)
  */
 static void menu_nfc_draw_scan_actions_(void)
 {
-    uint8_t scroll = 0U;
-
-    menu_nfc_draw_frame_("NFC");
+    const char *labels[MENU_NFC_SCAN_ACTION_MAX];
 
     if((s_scan_meta == NULL) || (s_scan_meta->action_count == 0U))
     {
-        poom_arduboy_set_cursor(6, 30);
-        (void)poom_arduboy_print(F("No actions"));
-        poom_arduboy_set_cursor(72, 56);
-        (void)poom_arduboy_print(F("B:BACK"));
-        poom_arduboy_display();
+        menu_nfc_ui_begin_(s_menu_nfc_mifare_mode ? "MIFARE CLASSIC" : "NFC OPTIONS");
+        poom_ui_text_draw(43, 27, "NO ACTIONS", WHITE);
+        menu_nfc_ui_finish_(NULL, NULL, "BACK", 0, 1);
         return;
     }
 
     menu_nfc_scan_actions_adjust_scroll_();
-    scroll = s_scan_meta->action_scroll;
-
-    for(uint8_t row = 0U; row < VISIBLE_ROWS; row++)
+    for(uint8_t i = 0U; i < s_scan_meta->action_count; i++)
     {
-        const uint8_t idx = (uint8_t)(scroll + row);
-        const int16_t y = (int16_t)(LIST_Y0 + (int16_t)row * ROW_STEP);
-        if(idx >= s_scan_meta->action_count)
-        {
-            break;
-        }
-
-        poom_arduboy_set_cursor(4, y);
-        (void)poom_arduboy_print(menu_nfc_scan_action_label_(s_scan_meta->actions[idx]));
-
-        if(idx == s_scan_meta->action_sel)
-        {
-            poom_arduboy_fill_rect(0, (int16_t)(y - 1), ARDUBOY_WIDTH, ROW_HILITE_H, INVERT);
-        }
+        labels[i] = menu_nfc_scan_action_label_(s_scan_meta->actions[i]);
     }
 
-    poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(F("A:OK"));
-    poom_arduboy_set_cursor(72, 56);
-    (void)poom_arduboy_print(F("B:BACK"));
-    poom_arduboy_display();
+    menu_nfc_ui_begin_(s_menu_nfc_mifare_mode ? "MIFARE CLASSIC" : "NFC OPTIONS");
+    const poom_ui_list_t list = {
+        .items = labels,
+        .count = s_scan_meta->action_count,
+        .selected = s_scan_meta->action_sel,
+        .visible_rows = 5U,
+    };
+    poom_ui_list_draw(&list);
+    menu_nfc_ui_finish_(NULL, "SELECT", "BACK", 0, 1);
 }
 
 static void menu_nfc_draw_emv_app_select_(void)
 {
-    uint8_t scroll;
+    char lines[MENU_NFC_EMV_APP_MAX][22];
+    const char *labels[MENU_NFC_EMV_APP_MAX];
 
-    menu_nfc_draw_frame_("EMV APPS");
     if(s_scan_meta == NULL || s_scan_meta->emv_apps == NULL || s_scan_meta->emv_app_count < 2U)
     {
-        poom_arduboy_set_cursor(6, 30);
-        (void)poom_arduboy_print(F("No app choices"));
-        poom_arduboy_display();
+        menu_nfc_ui_begin_("EMV APPS");
+        poom_ui_text_draw(37, 27, "NO APP CHOICES", WHITE);
+        menu_nfc_ui_finish_(NULL, NULL, "BACK", 0, 1);
         return;
     }
 
-    scroll = s_scan_meta->emv_app_scroll;
-    if(s_scan_meta->emv_app_sel < scroll)
+    for(uint8_t idx = 0U; idx < s_scan_meta->emv_app_count; idx++)
     {
-        scroll = s_scan_meta->emv_app_sel;
-    }
-    else if(s_scan_meta->emv_app_sel >= (uint8_t)(scroll + VISIBLE_ROWS))
-    {
-        scroll = (uint8_t)(s_scan_meta->emv_app_sel - VISIBLE_ROWS + 1U);
-    }
-    s_scan_meta->emv_app_scroll = scroll;
-
-    for(uint8_t row = 0U; row < VISIBLE_ROWS; row++)
-    {
-        const uint8_t idx = (uint8_t)(scroll + row);
-        const int16_t y = (int16_t)(LIST_Y0 + (int16_t)row * ROW_STEP);
-        char line[22];
         const char* name;
         const char* brand;
         menu_nfc_emv_candidate_t* candidate;
 
-        if(idx >= s_scan_meta->emv_app_count)
-        {
-            break;
-        }
         candidate = &s_scan_meta->emv_apps[idx];
         brand = menu_nfc_emv_brand_from_aid_(candidate->aid, candidate->aid_len);
         name = (candidate->label[0] != '\0') ? candidate->label :
                ((brand != NULL) ? brand : "EMV APP");
         if(candidate->aid_len >= 2U)
         {
-            (void)snprintf(line,
-                           sizeof(line),
+            (void)snprintf(lines[idx],
+                           sizeof(lines[idx]),
                            "%.15s %02X%02X",
                            name,
                            candidate->aid[candidate->aid_len - 2U],
@@ -4579,22 +4825,20 @@ static void menu_nfc_draw_emv_app_select_(void)
         }
         else
         {
-            (void)snprintf(line, sizeof(line), "%.21s", name);
+            (void)snprintf(lines[idx], sizeof(lines[idx]), "%.21s", name);
         }
-
-        poom_arduboy_set_cursor(4, y);
-        (void)poom_arduboy_print(line);
-        if(idx == s_scan_meta->emv_app_sel)
-        {
-            poom_arduboy_fill_rect(0, (int16_t)(y - 1), ARDUBOY_WIDTH, ROW_HILITE_H, INVERT);
-        }
+        labels[idx] = lines[idx];
     }
 
-    poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(F("A:SELECT"));
-    poom_arduboy_set_cursor(82, 56);
-    (void)poom_arduboy_print(F("B:BACK"));
-    poom_arduboy_display();
+    menu_nfc_ui_begin_("EMV APPS");
+    const poom_ui_list_t list = {
+        .items = labels,
+        .count = s_scan_meta->emv_app_count,
+        .selected = s_scan_meta->emv_app_sel,
+        .visible_rows = 5U,
+    };
+    poom_ui_list_draw(&list);
+    menu_nfc_ui_finish_("CHOOSE", "SELECT", "BACK", 0, 1);
 }
 
 /**
@@ -4610,25 +4854,15 @@ static void menu_nfc_draw_emulate_source_(void)
         "T4T default",
     };
 
-    menu_nfc_draw_frame_("NFC");
-
-    for(int row = 0; row < (int)MENU_NFC_EMU_SRC_COUNT; row++)
-    {
-        const int16_t y = (int16_t)(MAIN_LIST_Y0 + (int16_t)row * MAIN_ROW_STEP);
-        poom_arduboy_set_cursor(4, y);
-        (void)poom_arduboy_print(labels[row]);
-
-        if(row == (int)s_emu_source_sel)
-        {
-            poom_arduboy_fill_rect(0, (int16_t)(y - 1), ARDUBOY_WIDTH, MAIN_ROW_HILITE_H, INVERT);
-        }
-    }
-
-    poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(F("A:SEL"));
-    poom_arduboy_set_cursor(72, 56);
-    (void)poom_arduboy_print(F("B:BACK"));
-    poom_arduboy_display();
+    menu_nfc_ui_begin_("EMULATE SOURCE");
+    const poom_ui_list_t list = {
+        .items = labels,
+        .count = MENU_NFC_EMU_SRC_COUNT,
+        .selected = s_emu_source_sel,
+        .visible_rows = MENU_NFC_EMU_SRC_COUNT,
+    };
+    poom_ui_list_draw(&list);
+    menu_nfc_ui_finish_(NULL, "SELECT", "BACK", 0, 1);
 }
 
 /**
@@ -4835,6 +5069,7 @@ static void menu_nfc_draw_amiibo_list_(void)
     char title[MENU_NFC_AMIIBO_TITLE_CHARS + 1U];
     const bool sub = menu_nfc_amiibo_in_subfolder_();
     const int count = (s_amiibo->list != NULL) ? (int)s_amiibo->list_count : 0;
+    const char *back = (sub && !s_amiibo->results && !s_amiibo->favs_view) ? "UP" : "BACK";
 
     if(s_amiibo->results)
     {
@@ -4856,24 +5091,22 @@ static void menu_nfc_draw_amiibo_list_(void)
         (void)snprintf(title, sizeof(title), "%s", s_amiibo->tags_mode ? "NFC TAGS" : "USE AMIIBO");
     }
 
+    menu_nfc_ui_begin_(title);
+
     if(count <= 0)
     {
-        menu_nfc_draw_frame_(title);
-        poom_arduboy_set_cursor(6, 30);
+        const char *line0 = s_amiibo->favs_view ? "NO FAVOURITES" :
+                            (sub ? "EMPTY FOLDER" :
+                             (s_amiibo->tags_mode ? "NO SAVED TAGS" : "NO SAVED AMIIBO"));
+        int16_t x = (int16_t)((ARDUBOY_WIDTH - poom_ui_text_width(line0)) / 2);
+        poom_ui_text_draw((x > 0) ? x : 0, s_amiibo->favs_view ? 22 : 27, line0, WHITE);
         if(s_amiibo->favs_view)
         {
-            (void)poom_arduboy_print(F("No favourites"));
-            poom_arduboy_set_cursor(6, 42);
-            (void)poom_arduboy_print(F("Hold A to star"));
+            const char *line1 = "HOLD A TO STAR";
+            x = (int16_t)((ARDUBOY_WIDTH - poom_ui_text_width(line1)) / 2);
+            poom_ui_text_draw((x > 0) ? x : 0, 32, line1, WHITE);
         }
-        else
-        {
-            (void)poom_arduboy_print(sub ? F("Empty folder") :
-                                     (s_amiibo->tags_mode ? F("No saved tags") : F("No saved Amiibo")));
-        }
-        poom_arduboy_set_cursor(72, 56);
-        (void)poom_arduboy_print((sub && !s_amiibo->favs_view) ? F("B:UP") : F("B:BACK"));
-        poom_arduboy_display();
+        menu_nfc_ui_finish_(NULL, NULL, (sub && !s_amiibo->favs_view) ? "UP" : "BACK", 0, 1);
         return;
     }
 
@@ -4882,17 +5115,17 @@ static void menu_nfc_draw_amiibo_list_(void)
     if(sel < 0) sel = 0;
     if(sel > (count - 1)) sel = count - 1;
     if(sel < scroll) scroll = sel;
-    if(sel >= (scroll + VISIBLE_ROWS)) scroll = sel - VISIBLE_ROWS + 1;
-    int max_scroll = count - VISIBLE_ROWS;
+    if(sel >= (scroll + MENU_NFC_AMIIBO_VISIBLE_ROWS)) scroll = sel - MENU_NFC_AMIIBO_VISIBLE_ROWS + 1;
+    int max_scroll = count - MENU_NFC_AMIIBO_VISIBLE_ROWS;
     if(max_scroll < 0) max_scroll = 0;
     if(scroll < 0) scroll = 0;
     if(scroll > max_scroll) scroll = max_scroll;
     s_amiibo->list_sel = (int16_t)sel;
     s_amiibo->list_scroll = (int16_t)scroll;
 
-    menu_nfc_draw_frame_(title);
-
-    for(int row = 0; row < VISIBLE_ROWS; row++)
+    /* Same rows, font and highlight as poom_ui_list_draw(). */
+    poom_arduboy_set_text_size(1);
+    for(int row = 0; row < MENU_NFC_AMIIBO_VISIBLE_ROWS; row++)
     {
         const int idx = scroll + row;
         if(idx >= count)
@@ -4900,7 +5133,7 @@ static void menu_nfc_draw_amiibo_list_(void)
             break;
         }
         const menu_nfc_amiibo_entry_t* entry = &s_amiibo->list[idx];
-        const int16_t y = (int16_t)(LIST_Y0 + row * ROW_STEP);
+        const int16_t y = (int16_t)(MENU_NFC_AMIIBO_LIST_Y0 + row * MENU_NFC_AMIIBO_ROW_STEP);
         char label[sizeof(entry->name) + 2U];
         char line[22];
 
@@ -4924,35 +5157,26 @@ static void menu_nfc_draw_amiibo_list_(void)
         }
         menu_nfc_format_scrolling_name_(line, sizeof(line), label,
                                         MENU_NFC_AMIIBO_ROW_CHARS, idx == sel);
-        poom_arduboy_set_cursor(2, y);
+        poom_arduboy_set_cursor(6, y);
         (void)poom_arduboy_print(line);
         if(idx == sel)
         {
-            poom_arduboy_fill_rect(0, (int16_t)(y - 1), ARDUBOY_WIDTH, ROW_HILITE_H, INVERT);
+            poom_arduboy_fill_rect(3, (int16_t)(y - 1), 117, MENU_NFC_AMIIBO_ROW_STEP, INVERT);
         }
     }
 
     if(s_amiibo->results && (count == 1))
     {
-        poom_arduboy_set_cursor(2, (int16_t)(LIST_Y0 + ROW_STEP));
-        (void)poom_arduboy_print(F("No matches"));
+        poom_arduboy_set_cursor(6, (int16_t)(MENU_NFC_AMIIBO_LIST_Y0 + MENU_NFC_AMIIBO_ROW_STEP));
+        (void)poom_arduboy_print("No matches");
     }
 
-    if(scroll > 0)
-    {
-        poom_arduboy_fill_triangle(124, 12, 120, 16, 127, 16, WHITE);
-    }
-    if((scroll + VISIBLE_ROWS) < count)
-    {
-        poom_arduboy_fill_triangle(120, 48, 127, 48, 124, 52, WHITE);
-    }
+    poom_ui_scrollbar_draw((size_t)scroll, (size_t)MENU_NFC_AMIIBO_VISIBLE_ROWS, (size_t)count);
 
-    poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(s_amiibo->list[sel].search ? F("A:FIND") :
-                             ((s_amiibo->list[sel].folder || s_amiibo->list[sel].favs_row) ? F("A:OPEN") : F("A:SEL")));
-    poom_arduboy_set_cursor(72, 56);
-    (void)poom_arduboy_print((sub && !s_amiibo->results && !s_amiibo->favs_view) ? F("B:UP") : F("B:BACK"));
-    poom_arduboy_display();
+    menu_nfc_ui_finish_("CHOOSE",
+                        s_amiibo->list[sel].search ? "FIND" :
+                        ((s_amiibo->list[sel].folder || s_amiibo->list[sel].favs_row) ? "OPEN" : "SELECT"),
+                        back, 0, 1);
 }
 
 /**
@@ -4964,15 +5188,15 @@ static void menu_nfc_draw_emulate_sd_list_(void)
 {
     const int count = s_sd_dump_count;
     const bool restore = s_state == MENU_NFC_STATE_RESTORE_SD_LIST;
+    const char *labels[MENU_NFC_SD_MAX_FILES];
+    char lines[MENU_NFC_SD_MAX_FILES][22];
 
     if(count <= 0)
     {
-        menu_nfc_draw_frame_(restore ? "RESTORE" : "NFC");
-        poom_arduboy_set_cursor(6, 30);
-        (void)poom_arduboy_print(restore ? F("No Classic dumps") : F("No SD dumps"));
-        poom_arduboy_set_cursor(72, 56);
-        (void)poom_arduboy_print(F("B:BACK"));
-        poom_arduboy_display();
+        menu_nfc_ui_begin_(restore ? "RESTORE" : "NFC");
+        poom_ui_text_draw(restore ? 25 : 37, 27,
+                          restore ? "NO CLASSIC DUMPS" : "NO SD DUMPS", WHITE);
+        menu_nfc_ui_finish_(NULL, NULL, "BACK", 0, 1);
         return;
     }
 
@@ -4987,58 +5211,38 @@ static void menu_nfc_draw_emulate_sd_list_(void)
     if(s_sd_dump_scroll < 0) s_sd_dump_scroll = 0;
     if(s_sd_dump_scroll > max_scroll) s_sd_dump_scroll = max_scroll;
 
-    menu_nfc_draw_frame_(restore ? "RESTORE" : "NFC");
-
-    for(int row = 0; row < VISIBLE_ROWS; row++)
+    for(int idx = 0; idx < count; idx++)
     {
-        const int idx = s_sd_dump_scroll + row;
-        if(idx >= count)
-        {
-            break;
-        }
-
-        const int16_t y = (int16_t)(LIST_Y0 + row * ROW_STEP);
-        poom_arduboy_set_cursor(2, y);
-        char line[22];
-        (void)snprintf(line, sizeof(line), "%s%.17s",
+        (void)snprintf(lines[idx], sizeof(lines[idx]), "%s%.17s",
                        restore ? "MFC:" : "NFC:", s_sd_dump_files[idx].name);
-        (void)poom_arduboy_print(line);
-
-        if(idx == s_sd_dump_selected)
-        {
-            poom_arduboy_fill_rect(0, (int16_t)(y - 1), ARDUBOY_WIDTH, ROW_HILITE_H, INVERT);
-        }
+        labels[idx] = lines[idx];
     }
 
-    poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(F("A:SEL"));
-    poom_arduboy_set_cursor(72, 56);
-    (void)poom_arduboy_print(F("B:BACK"));
-    poom_arduboy_display();
+    menu_nfc_ui_begin_(restore ? "RESTORE" : "NFC SD");
+    const poom_ui_list_t list = {
+        .items = labels,
+        .count = (size_t)count,
+        .selected = (size_t)s_sd_dump_selected,
+        .visible_rows = 5U,
+    };
+    poom_ui_list_draw(&list);
+    menu_nfc_ui_finish_("CHOOSE", "SELECT", "BACK", 0, 1);
 }
 
 static void menu_nfc_draw_restore_mode_(void)
 {
-    menu_nfc_draw_frame_("RESTORE");
-
-    poom_arduboy_set_cursor(4, 17);
-    (void)poom_arduboy_print(F("DATA ONLY"));
-    if(!s_restore_write_trailers)
-        poom_arduboy_fill_rect(0, 16, ARDUBOY_WIDTH, ROW_HILITE_H, INVERT);
-
-    poom_arduboy_set_cursor(4, 29);
-    (void)poom_arduboy_print(F("FULL + KEYS"));
-    if(s_restore_write_trailers)
-        poom_arduboy_fill_rect(0, 28, ARDUBOY_WIDTH, ROW_HILITE_H, INVERT);
-
-    poom_arduboy_set_cursor(4, 42);
-    (void)poom_arduboy_print(s_restore_write_trailers ? F("Writes access bits")
-                                                       : F("Skips sector keys"));
-    poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(F("A:START"));
-    poom_arduboy_set_cursor(72, 56);
-    (void)poom_arduboy_print(F("B:BACK"));
-    poom_arduboy_display();
+    static const char *const labels[] = {"DATA ONLY", "FULL + KEYS"};
+    menu_nfc_ui_begin_("RESTORE");
+    const poom_ui_list_t list = {
+        .items = labels,
+        .count = 2U,
+        .selected = s_restore_write_trailers ? 1U : 0U,
+        .visible_rows = 2U,
+    };
+    poom_ui_list_draw(&list);
+    poom_ui_text_draw(4, 36, s_restore_write_trailers ? "WRITES ACCESS BITS" :
+                      "SKIPS SECTOR KEYS", WHITE);
+    menu_nfc_ui_finish_(NULL, "START", "BACK", 0, 1);
 }
 
 /**
@@ -5098,59 +5302,39 @@ static void storage_adjust_scroll_(int count)
 static void menu_nfc_draw_storage_list_(void)
 {
     const int count = (int)s_store_cache.count;
+    const char *labels[POOM_NFC_STORE_MAX_CARDS];
+    char lines[POOM_NFC_STORE_MAX_CARDS][22];
     storage_adjust_scroll_(count);
-
-    poom_arduboy_clear();
-    poom_arduboy_set_text_size(1);
-
-    poom_arduboy_set_cursor(2, 2);
-    (void)poom_arduboy_print(F("NFC"));
 
     char top[22];
     (void)snprintf(top, sizeof(top), "Cards:%u/%u", (unsigned)s_store_cache.count, (unsigned)POOM_NFC_STORE_MAX_CARDS);
-
-    int16_t x_cards = (int16_t)(ARDUBOY_WIDTH - (int)strlen(top) * 6);
-    if (x_cards < 30)
+    for (int idx = 0; idx < count; idx++)
     {
-        x_cards = 30;
-    }
-    poom_arduboy_set_cursor(x_cards, 2);
-    (void)poom_arduboy_print(top);
-
-    poom_arduboy_fill_rect(0, 0, ARDUBOY_WIDTH, HEADER_H, INVERT);
-    poom_arduboy_draw_rect(0, BOX_Y, ARDUBOY_WIDTH, BOX_H, WHITE);
-
-    for (int row = 0; row < VISIBLE_ROWS; row++)
-    {
-        const int idx = s_store_scroll + row;
-        if (idx >= count)
-        {
-            break;
-        }
-
         const poom_nfc_card_id_t *id = &s_store_cache.cards[idx];
         char uid[POOM_NFC_CARD_UID_MAX * 2U + 1U];
         menu_nfc_format_uid_hex_(id, uid, sizeof(uid));
 
-        char line[22];
-        (void)snprintf(line, sizeof(line), "%c:%.18s", menu_nfc_type_char_(id->type), uid);
-
-        const int16_t y = (int16_t)(LIST_Y0 + row * ROW_STEP);
-        poom_arduboy_set_cursor(2, y);
-        (void)poom_arduboy_print(line);
-
-        if (idx == s_store_selected)
-        {
-            poom_arduboy_fill_rect(0, (int16_t)(y - 1), ARDUBOY_WIDTH, ROW_HILITE_H, INVERT);
-        }
+        (void)snprintf(lines[idx], sizeof(lines[idx]), "%c:%.18s", menu_nfc_type_char_(id->type), uid);
+        labels[idx] = lines[idx];
     }
 
-    poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(F("A:DEL R:CLR"));
-    poom_arduboy_set_cursor(72, 56);
-    (void)poom_arduboy_print(F("B:BACK"));
-
-    poom_arduboy_display();
+    menu_nfc_ui_begin_("SAVED CARDS");
+    s_menu_nfc_ui.right = top;
+    if(count > 0)
+    {
+        const poom_ui_list_t list = {
+            .items = labels,
+            .count = (size_t)count,
+            .selected = (size_t)s_store_selected,
+            .visible_rows = 5U,
+        };
+        poom_ui_list_draw(&list);
+    }
+    else
+    {
+        poom_ui_text_draw(40, 27, "NO SAVED CARDS", WHITE);
+    }
+    menu_nfc_ui_finish_("NAV", "DELETE", "BACK", 0, 1);
 }
 
 /**
@@ -5161,42 +5345,36 @@ static void menu_nfc_draw_storage_list_(void)
 static void menu_nfc_draw_emulate_list_(void)
 {
     const int count = (int)s_store_cache.count;
+    const char *labels[POOM_NFC_STORE_MAX_CARDS];
+    char lines[POOM_NFC_STORE_MAX_CARDS][22];
     storage_adjust_scroll_(count);
 
-    menu_nfc_draw_frame_("NFC");
-
-
-    for (int row = 0; row < VISIBLE_ROWS; row++)
+    for (int idx = 0; idx < count; idx++)
     {
-        const int idx = s_store_scroll + row;
-        if (idx >= count)
-        {
-            break;
-        }
-
         const poom_nfc_card_id_t *id = &s_store_cache.cards[idx];
         char uid[POOM_NFC_CARD_UID_MAX * 2U + 1U];
         menu_nfc_format_uid_hex_(id, uid, sizeof(uid));
 
-        char line[22];
-        (void)snprintf(line, sizeof(line), "%c:%.18s", menu_nfc_type_char_(id->type), uid);
-
-        const int16_t y = (int16_t)(LIST_Y0 + row * ROW_STEP);
-        poom_arduboy_set_cursor(2, y);
-        (void)poom_arduboy_print(line);
-
-        if (idx == s_store_selected)
-        {
-            poom_arduboy_fill_rect(0, (int16_t)(y - 1), ARDUBOY_WIDTH, ROW_HILITE_H, INVERT);
-        }
+        (void)snprintf(lines[idx], sizeof(lines[idx]), "%c:%.18s", menu_nfc_type_char_(id->type), uid);
+        labels[idx] = lines[idx];
     }
 
-    poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(F("A:START"));
-    poom_arduboy_set_cursor(72, 56);
-    (void)poom_arduboy_print(F("B:BACK"));
-
-    poom_arduboy_display();
+    menu_nfc_ui_begin_("EMULATE");
+    if(count > 0)
+    {
+        const poom_ui_list_t list = {
+            .items = labels,
+            .count = (size_t)count,
+            .selected = (size_t)s_store_selected,
+            .visible_rows = 5U,
+        };
+        poom_ui_list_draw(&list);
+    }
+    else
+    {
+        poom_ui_text_draw(40, 27, "NO SAVED CARDS", WHITE);
+    }
+    menu_nfc_ui_finish_("NAV", "START", "BACK", 0, 1);
 }
 
 /**
@@ -5225,22 +5403,17 @@ static void menu_nfc_draw_emulate_running_(void)
        (s_amiibo != NULL))
     {
         char name_line[22];
-        menu_nfc_draw_frame_("AMIIBO");
-        poom_arduboy_set_cursor(4, 17);
-        (void)poom_arduboy_print(F("Emulating:"));
+        menu_nfc_ui_begin_("AMIIBO");
+        poom_ui_text_draw(4, 12, "EMULATING", WHITE);
         menu_nfc_format_scrolling_name_(
             name_line, sizeof(name_line), s_amiibo->name, 20U, true);
-        poom_arduboy_set_cursor(4, 29);
-        (void)poom_arduboy_print(name_line);
-        poom_arduboy_set_cursor(4, 42);
-        (void)poom_arduboy_print(F("Ready for reader"));
-        poom_arduboy_set_cursor(72, 56);
-        (void)poom_arduboy_print(F("B:STOP"));
-        poom_arduboy_display();
+        poom_ui_text_draw(4, 22, name_line, WHITE);
+        poom_ui_text_draw(4, 34, "READY FOR READER", WHITE);
+        menu_nfc_ui_finish_(NULL, NULL, "STOP", 0, 1);
         return;
     }
 
-    menu_nfc_draw_frame_("NFC");
+    menu_nfc_ui_begin_("NFC EMULATE");
     char uid[POOM_NFC_CARD_UID_MAX * 2U + 1U];
     uid[0] = '\0';
 
@@ -5249,14 +5422,12 @@ static void menu_nfc_draw_emulate_running_(void)
         menu_nfc_format_uid_hex_(&s_emu_active_id, uid, sizeof(uid));
     }
 
-    poom_arduboy_set_cursor(4, MENU_NFC_INFO_Y0);
     {
         char mode_line[22];
         (void)snprintf(mode_line, sizeof(mode_line), "Emulating %s...", mode_label);
-        (void)poom_arduboy_print(mode_line);
+        poom_ui_text_draw(4, 12, mode_line, WHITE);
     }
 
-    poom_arduboy_set_cursor(2, (int16_t)(MENU_NFC_INFO_Y0 + MENU_NFC_INFO_STEP));
     if (s_emu_active_id_valid)
     {
         char uid_compact[22];
@@ -5266,14 +5437,13 @@ static void menu_nfc_draw_emulate_running_(void)
         char tmp[64];
         (void)snprintf(tmp, sizeof(tmp), "UID%u:%s", (unsigned)s_emu_active_id.uid_len, uid_compact);
         (void)snprintf(line_uid, sizeof(line_uid), "%.21s", tmp);
-        (void)poom_arduboy_print(line_uid);
+        poom_ui_text_draw(2, 22, line_uid, WHITE);
     }
     else
     {
-        (void)poom_arduboy_print(F("UID:<none>"));
+        poom_ui_text_draw(2, 22, "UID:NONE", WHITE);
     }
 
-    poom_arduboy_set_cursor(2, (int16_t)(MENU_NFC_INFO_Y0 + 2 * MENU_NFC_INFO_STEP));
     if (s_emu_active_id_valid &&
         ((s_emu_active_id.flags & POOM_NFC_CARD_FLAG_ATQA_SET) != 0U) &&
         ((s_emu_active_id.flags & POOM_NFC_CARD_FLAG_SAK_SET) != 0U))
@@ -5285,17 +5455,14 @@ static void menu_nfc_draw_emulate_running_(void)
                        (unsigned)s_emu_active_id.atqa[0],
                        (unsigned)s_emu_active_id.atqa[1],
                        (unsigned)s_emu_active_id.sak);
-        (void)poom_arduboy_print(line2);
+        poom_ui_text_draw(2, 32, line2, WHITE);
     }
     else
     {
-        (void)poom_arduboy_print(F("ATQA/SAK: N/A"));
+        poom_ui_text_draw(2, 32, "ATQA/SAK: N/A", WHITE);
     }
 
-    poom_arduboy_set_cursor(72, 56);
-    (void)poom_arduboy_print(F("B:STOP"));
-
-    poom_arduboy_display();
+    menu_nfc_ui_finish_(NULL, NULL, "STOP", 0, 1);
 }
 
 /**
@@ -5306,27 +5473,10 @@ static void menu_nfc_draw_emulate_running_(void)
  */
 static void menu_nfc_draw_confirm_(const char *title)
 {
-    menu_nfc_draw_frame_("NFC");
-
-    poom_arduboy_set_cursor(4, 22);
-    (void)poom_arduboy_print(title ? title : "Confirm?");
-
-    poom_arduboy_set_cursor(4, 34);
-    if (s_yes_selected)
-    {
-        (void)poom_arduboy_print(F("[YES] NO"));
-    }
-    else
-    {
-        (void)poom_arduboy_print(F("YES [NO]"));
-    }
-
-    poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(F("L/R:SEL"));
-    poom_arduboy_set_cursor(72, 56);
-    (void)poom_arduboy_print(F("A:OK B:BK"));
-
-    poom_arduboy_display();
+    menu_nfc_ui_begin_("NFC");
+    poom_ui_text_draw(4, 20, title ? title : "CONFIRM", WHITE);
+    poom_ui_text_draw(4, 32, s_yes_selected ? "[YES] NO" : "YES [NO]", WHITE);
+    menu_nfc_ui_finish_("L/R", "OK", "BACK", 0, 1);
 }
 
 /**
@@ -5336,18 +5486,10 @@ static void menu_nfc_draw_confirm_(const char *title)
  */
 static void menu_nfc_draw_info_(void)
 {
-    menu_nfc_draw_frame_("NFC");
-
-    poom_arduboy_set_cursor(4, 24);
-    (void)poom_arduboy_print(s_info_line0);
-
-    poom_arduboy_set_cursor(4, 36);
-    (void)poom_arduboy_print(s_info_line1);
-
-    poom_arduboy_set_cursor(72, 56);
-    (void)poom_arduboy_print(F("B:BACK"));
-
-    poom_arduboy_display();
+    menu_nfc_ui_begin_("NFC");
+    poom_ui_text_draw(4, 22, s_info_line0, WHITE);
+    poom_ui_text_draw(4, 32, s_info_line1, WHITE);
+    menu_nfc_ui_finish_(NULL, NULL, "BACK", 0, 1);
 }
 
 /**
@@ -5818,6 +5960,8 @@ static void menu_nfc_run_scan_(void)
         s_menu_nfc_scan_cancel_requested = false;
         poom_nfc_controller_stop();
         menu_nfc_scan_meta_release_();
+        s_menu_nfc_payment_mode = false;
+        s_menu_nfc_mifare_mode = false;
         s_state = MENU_NFC_STATE_MAIN;
         menu_nfc_request_redraw_();
         return;
@@ -5863,6 +6007,8 @@ static void menu_nfc_run_scan_(void)
         {
             s_menu_nfc_scan_cancel_requested = false;
             menu_nfc_scan_meta_release_();
+            s_menu_nfc_payment_mode = false;
+            s_menu_nfc_mifare_mode = false;
             s_state = MENU_NFC_STATE_MAIN;
             menu_nfc_request_redraw_();
             return;
@@ -5870,6 +6016,8 @@ static void menu_nfc_run_scan_(void)
 
         if(!ok)
         {
+            s_menu_nfc_payment_mode = false;
+            s_menu_nfc_mifare_mode = false;
             menu_nfc_set_info_return_("Scan failed", "Try again", MENU_NFC_STATE_MAIN);
             return;
         }
@@ -5885,6 +6033,40 @@ static void menu_nfc_run_scan_(void)
         nfc_ident_card_type_to_str(card_type),
         menu_nfc_scan_is_isodep_candidate_(&s_scan_dump) ? "yes" : "no",
         (unsigned)s_scan_dump.read_mode);
+
+    if(s_menu_nfc_payment_mode)
+    {
+        if(!menu_nfc_scan_is_isodep_candidate_(&s_scan_dump) ||
+           !menu_nfc_prepare_emv_scan_view_())
+        {
+            s_menu_nfc_payment_mode = false;
+            menu_nfc_set_info_return_("Not payment card", "ISO-DEP required", MENU_NFC_STATE_MAIN);
+            return;
+        }
+        s_scan_meta->info_scroll = 0U;
+        if(s_state != MENU_NFC_STATE_EMV_APP_SELECT)
+        {
+            s_state = menu_nfc_scan_primary_state_();
+        }
+        menu_nfc_request_redraw_();
+        return;
+    }
+
+    if(s_menu_nfc_mifare_mode)
+    {
+        if(!poom_mifare_classic_is_supported_card(card_type))
+        {
+            s_menu_nfc_mifare_mode = false;
+            menu_nfc_set_info_return_("Not MIFARE", "Classic required", MENU_NFC_STATE_MAIN);
+            return;
+        }
+        menu_nfc_prepare_mifare_basic_scan_view_(card_type);
+        s_scan_meta->info_scroll = 0U;
+        s_state = menu_nfc_scan_primary_state_();
+        menu_nfc_request_redraw_();
+        return;
+    }
+
     menu_nfc_prepare_basic_scan_view_(card_type);
     s_scan_meta->info_scroll = 0U;
     s_state = menu_nfc_scan_primary_state_();
@@ -6822,11 +7004,14 @@ static void menu_nfc_exit_(void)
     s_menu_nfc_active = false;
     s_menu_nfc_exit_requested = false;
     s_menu_nfc_scan_requested = false;
+    s_menu_nfc_payment_mode = false;
+    s_menu_nfc_mifare_mode = false;
     s_menu_nfc_scan_cancel_requested = true;
     s_menu_nfc_mifare_read_requested = false;
     s_menu_nfc_mifare_read_active = false;
     s_menu_nfc_t2t_read_requested = false;
     s_menu_nfc_t2t_read_active = false;
+    s_menu_nfc_mifare_menu_sel = 0U;
     s_menu_nfc_restore_requested = false;
     s_menu_nfc_amiibo_search_requested = false;
 
@@ -6971,6 +7156,19 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
             menu_nfc_amiibo_ctx_release_();
             s_state = MENU_NFC_STATE_MAIN;
         }
+        else if(s_state == MENU_NFC_STATE_MIFARE_MENU)
+        {
+            s_menu_nfc_payment_mode = false;
+            s_menu_nfc_mifare_mode = false;
+            s_state = MENU_NFC_STATE_MAIN;
+        }
+        else if(s_state == MENU_NFC_STATE_SCAN_READY)
+        {
+            menu_nfc_scan_meta_release_();
+            s_menu_nfc_payment_mode = false;
+            s_menu_nfc_mifare_mode = false;
+            s_state = MENU_NFC_STATE_MAIN;
+        }
         else if ((s_state == MENU_NFC_STATE_EMULATE_LIST) || (s_state == MENU_NFC_STATE_EMULATE_SD_LIST))
         {
             s_state = MENU_NFC_STATE_EMULATE_SOURCE;
@@ -6981,13 +7179,15 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         }
         else if(s_state == MENU_NFC_STATE_RESTORE_SD_LIST)
         {
-            s_state = MENU_NFC_STATE_MAIN;
+            s_state = MENU_NFC_STATE_MIFARE_MENU;
         }
         else if (s_state == MENU_NFC_STATE_SCAN_INFO)
         {
             if(menu_nfc_scan_primary_state_() == MENU_NFC_STATE_SCAN_INFO)
             {
                 menu_nfc_scan_meta_release_();
+                s_menu_nfc_payment_mode = false;
+                s_menu_nfc_mifare_mode = false;
                 s_state = MENU_NFC_STATE_MAIN;
             }
             else
@@ -7006,6 +7206,8 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         else if(s_state == MENU_NFC_STATE_SCAN_RESULT)
         {
             menu_nfc_scan_meta_release_();
+            s_menu_nfc_payment_mode = false;
+            s_menu_nfc_mifare_mode = false;
             s_state = MENU_NFC_STATE_MAIN;
         }
         else if (s_state == MENU_NFC_STATE_SCAN_ACTIONS)
@@ -7014,13 +7216,23 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         }
         else if(s_state == MENU_NFC_STATE_EMV_APP_SELECT)
         {
-            if(s_scan_meta != NULL)
+            if(s_menu_nfc_payment_mode)
             {
-                free(s_scan_meta->emv_apps);
-                s_scan_meta->emv_apps = NULL;
-                s_scan_meta->emv_app_count = 0U;
+                menu_nfc_scan_meta_release_();
+                s_menu_nfc_payment_mode = false;
+                s_menu_nfc_mifare_mode = false;
+                s_state = MENU_NFC_STATE_MAIN;
             }
-            s_state = MENU_NFC_STATE_SCAN_ACTIONS;
+            else
+            {
+                if(s_scan_meta != NULL)
+                {
+                    free(s_scan_meta->emv_apps);
+                    s_scan_meta->emv_apps = NULL;
+                    s_scan_meta->emv_app_count = 0U;
+                }
+                s_state = MENU_NFC_STATE_SCAN_ACTIONS;
+            }
         }
         else if (s_state == MENU_NFC_STATE_EMULATE_SOURCE)
         {
@@ -7054,13 +7266,34 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         {
             if (s_opt == MENU_NFC_OPT_SCAN)
             {
+                s_menu_nfc_payment_mode = false;
+                s_menu_nfc_mifare_mode = false;
                 if(!menu_nfc_scan_meta_acquire_())
                 {
                     menu_nfc_set_info_return_("No RAM for read", "", MENU_NFC_STATE_MAIN);
                     return;
                 }
                 s_menu_nfc_scan_cancel_requested = false;
-                s_menu_nfc_scan_requested = true;
+                s_state = MENU_NFC_STATE_SCAN_READY;
+            }
+            else if(s_opt == MENU_NFC_OPT_PAYMENT)
+            {
+                s_menu_nfc_payment_mode = true;
+                s_menu_nfc_mifare_mode = false;
+                if(!menu_nfc_scan_meta_acquire_())
+                {
+                    menu_nfc_set_info_return_("No RAM for payment", "", MENU_NFC_STATE_MAIN);
+                    return;
+                }
+                s_menu_nfc_scan_cancel_requested = false;
+                s_state = MENU_NFC_STATE_SCAN_READY;
+            }
+            else if(s_opt == MENU_NFC_OPT_MIFARE)
+            {
+                s_menu_nfc_payment_mode = false;
+                s_menu_nfc_mifare_mode = true;
+                s_menu_nfc_mifare_menu_sel = 0U;
+                s_state = MENU_NFC_STATE_MIFARE_MENU;
             }
             else if(s_opt == MENU_NFC_OPT_AMIIBO)
             {
@@ -7077,16 +7310,55 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
                 s_emu_source_sel = MENU_NFC_EMU_SRC_EMBEDDED;
                 s_state = MENU_NFC_STATE_EMULATE_SOURCE;
             }
-            else if(s_opt == MENU_NFC_OPT_RESTORE)
-            {
-                menu_nfc_sd_load_items_(MENU_NFC_SD_ITEM_MFC_DUMP);
-                s_state = MENU_NFC_STATE_RESTORE_SD_LIST;
-            }
             else if (s_opt == MENU_NFC_OPT_STORAGE)
             {
                 menu_nfc_load_store_cache_();
                 s_state = MENU_NFC_STATE_STORAGE_LIST;
             }
+        }
+        menu_nfc_request_redraw_();
+        return;
+    }
+
+    if(s_state == MENU_NFC_STATE_MIFARE_MENU)
+    {
+        if((ev.button == BTN_UP) && (s_menu_nfc_mifare_menu_sel > 0U))
+        {
+            s_menu_nfc_mifare_menu_sel--;
+        }
+        else if((ev.button == BTN_DOWN) && (s_menu_nfc_mifare_menu_sel < 1U))
+        {
+            s_menu_nfc_mifare_menu_sel++;
+        }
+        else if(ev.button == BTN_A)
+        {
+            if(s_menu_nfc_mifare_menu_sel == 0U)
+            {
+                if(!menu_nfc_scan_meta_acquire_())
+                {
+                    menu_nfc_set_info_return_("No RAM for MIFARE", "", MENU_NFC_STATE_MIFARE_MENU);
+                    return;
+                }
+                s_menu_nfc_scan_cancel_requested = false;
+                s_state = MENU_NFC_STATE_SCAN_READY;
+            }
+            else
+            {
+                menu_nfc_sd_load_items_(MENU_NFC_SD_ITEM_MFC_DUMP);
+                s_state = MENU_NFC_STATE_RESTORE_SD_LIST;
+            }
+        }
+        menu_nfc_request_redraw_();
+        return;
+    }
+
+    if(s_state == MENU_NFC_STATE_SCAN_READY)
+    {
+        if(ev.button == BTN_A)
+        {
+            s_menu_nfc_scan_cancel_requested = false;
+            s_menu_nfc_scan_requested = true;
+            s_state = MENU_NFC_STATE_SCAN_SCANNING;
         }
         menu_nfc_request_redraw_();
         return;
@@ -7265,7 +7537,7 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
             }
         }
         else if ((ev.button == BTN_DOWN) && (s_scan_meta != NULL) &&
-                 (menu_nfc_scan_total_info_lines_() > MENU_NFC_SCAN_SUMMARY_LINES))
+                 (menu_nfc_scan_total_info_lines_() > MENU_NFC_SCAN_RESULT_VISIBLE_LINES))
         {
             s_scan_meta->info_scroll = 0U;
             s_state = MENU_NFC_STATE_SCAN_INFO;
@@ -7636,6 +7908,8 @@ static void menu_nfc_ui_task_(void *arg)
             if(s_state == MENU_NFC_STATE_MAIN)
             {
                 menu_nfc_scan_meta_release_();
+                s_menu_nfc_payment_mode = false;
+                s_menu_nfc_mifare_mode = false;
             }
             menu_nfc_refresh_saved_count_();
             s_menu_nfc_input_dirty = true;
@@ -7730,10 +8004,12 @@ static void menu_nfc_ui_task_(void *arg)
             switch (s_state)
             {
                 case MENU_NFC_STATE_MAIN:                 menu_nfc_draw_main_(); break;
+                case MENU_NFC_STATE_SCAN_READY:           menu_nfc_draw_scan_ready_(); break;
                 case MENU_NFC_STATE_SCAN_SCANNING:        menu_nfc_draw_scanning_(); break;
                 case MENU_NFC_STATE_SCAN_RESULT:          menu_nfc_draw_scan_result_(); break;
                 case MENU_NFC_STATE_SCAN_INFO:            menu_nfc_draw_scan_info_(); break;
                 case MENU_NFC_STATE_SCAN_ACTIONS:         menu_nfc_draw_scan_actions_(); break;
+                case MENU_NFC_STATE_MIFARE_MENU:          menu_nfc_draw_mifare_menu_(); break;
                 case MENU_NFC_STATE_EMV_APP_SELECT:       menu_nfc_draw_emv_app_select_(); break;
                 case MENU_NFC_STATE_AMIIBO_MENU:          menu_nfc_draw_amiibo_menu_(); break;
                 case MENU_NFC_STATE_AMIIBO_SCANNING:      menu_nfc_draw_busy_progress_("COPY AMIIBO", "Hold near POOM", 0U, 1U); break;
@@ -7775,6 +8051,12 @@ static void menu_nfc_ui_task_(void *arg)
             s_menu_nfc_input_dirty = true;
         }
 
+        /* Animate the card prompt while waiting for A:START. */
+        if(s_state == MENU_NFC_STATE_SCAN_READY)
+        {
+            s_menu_nfc_input_dirty = true;
+        }
+
         TickType_t wait_ticks = pdMS_TO_TICKS(MENU_NFC_UI_POLL_MS);
         const TickType_t now = xTaskGetTickCount();
         if ((s_state == MENU_NFC_STATE_INFO) && (s_info_until_tick > now))
@@ -7802,6 +8084,8 @@ void menu_nfc_show(void)
     s_menu_nfc_active = true;
     s_menu_nfc_exit_requested = false;
     s_menu_nfc_scan_requested = false;
+    s_menu_nfc_payment_mode = false;
+    s_menu_nfc_mifare_mode = false;
     s_menu_nfc_scan_cancel_requested = false;
     s_menu_nfc_mifare_read_requested = false;
     s_menu_nfc_mifare_read_active = false;

@@ -1,3 +1,83 @@
+## POOM 1.0.20
+
+### USER EXPERIENCE & COMMUNITY EXPANSION
+
+- A new firmware update focused on improving the POOM user experience, expanding NFC capabilities, refining network analysis tools and introducing new community-developed features.
+
+### USER EXPERIENCE — INTERFACE IMPROVEMENTS
+
+- Expanded the unified POOM interface across multiple applications.
+- Standardized navigation controls, layouts, icons and scrolling indicators.
+- Improved readability and information organization.
+- Enhanced tab navigation and button consistency across applications.
+- Maintained efficient memory usage while expanding the user interface.
+
+### NFC — APPLICATION REDESIGN
+
+- Reorganized NFC into dedicated applications:
+  - **NFC READER:** Identify NFC cards and tags, including manufacturer, UID, technology and supported capabilities.
+  - **PAYMENT CARD:** Inspect available EMV card information and recent transaction details, with sensitive information masked.
+  - **MIFARE CLASSIC:** Inspect MIFARE 1K/4K cards, blocks, card information and recovered keys.
+- Improved ISO-DEP card reading and identifier visualization.
+- Integrated MIFARE Classic restoration into its dedicated application.
+- Added a card placement screen before scanning.
+- Improved card information screens and overall NFC navigation.
+
+### WIFI RECON — NETWORK OBSERVATION
+
+- Redesigned the Observer interface using the unified POOM visual style.
+- Improved navigation across probe requests, access points, channels, system information and stations.
+- Enhanced visualization of signal strength, device addresses, channels and activity statistics.
+- Improved device inspection screens and network information readability.
+- Simplified navigation and removed redundant screens.
+
+### SCAN CHANNELS — RADIO ACTIVITY
+
+- Redesigned channel selection and monitoring screens.
+- Improved visualization of channel activity, statistics and captured frames.
+- Enhanced **MIX**, **SUMMARY** and **FRAMES** views.
+- Improved navigation between channels and monitoring modes.
+- Optimized information presentation for better wireless activity analysis.
+
+### SCAN NET — NETWORK DISCOVERY
+
+- Simplified the network scanning and configuration workflow.
+- Added configurable port scanning with common service presets and custom ports.
+- Improved local network host discovery and response-time visualization.
+- Organized host inspection into dedicated views:
+  - **HOST:** Host information.
+  - **TCP:** Open TCP ports.
+  - **UDP:** Responsive UDP ports.
+  - **SSH:** Available SSH service information.
+- Improved full TCP scanning and result visualization.
+- Enhanced navigation between discovered hosts and available services.
+
+### POLTERPOOM — COMMUNITY APPLICATION
+
+- Introduced **PolterPoom**, a community-developed paranormal exploration application designed specifically for POOM.
+- Includes **Spirit Box** and **Hunt Mode** for interactive experiments and environmental monitoring.
+- Offers a playful way to explore POOM's sensing capabilities.
+- An open-source experimental project with opportunities for further sensor integration and community improvements.
+- Project repository: [PolterPoom](https://github.com/jaychugstein/PolterPoom)
+
+### THE GAMER — QUICK GAME EXIT
+
+- Added the ability to exit any running game by holding **LEFT + A + B for 2 seconds**.
+- Returns directly to **THE GAMER** without requiring a manual power cycle.
+
+### **SPECIAL THANKS**
+
+- Special thanks to [**@l3allzh4ck**](https://github.com/l3allzh4ck) for his continued technical contributions, improvements and support in the development of POOM.
+- Special thanks to [**@jaychugstein**](https://github.com/jaychugstein) for bringing creativity and new possibilities to POOM through community-developed applications such as PolterPoom.
+- Thanks to everyone developing applications, testing new features, reporting issues and sharing ideas with the POOM community.
+
+**Let's keep building, experimenting and exploring new possibilities together!**
+
+**POOM keeps evolving thanks to its community!**
+
+
+
+
 ## POOM 1.0.19
 
 ### ZIGBEE EXPANSION & COMMUNITY UPDATE
