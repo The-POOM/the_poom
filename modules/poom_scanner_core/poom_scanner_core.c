@@ -55,6 +55,9 @@ static poom_scanner_core_state_t s_sc = {
 
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 static volatile uint8_t s_ieee_fixed_channel;
+static bool s_energy_detect_mode;
+static poom_scanner_core_ieee802154_energy_done_cb_t s_energy_done_cb;
+static void *s_energy_done_user;
 #if defined(CONFIG_IDF_TARGET_ESP32C5) || defined(CONFIG_IDF_TARGET_ESP32C6)
 static StaticSemaphore_t s_tx_done_storage, s_tx_mutex_storage;
 static SemaphoreHandle_t s_tx_done, s_tx_mutex;
@@ -90,6 +93,19 @@ static void IRAM_ATTR ieee_tx_failed_(const uint8_t* frame, esp_ieee802154_tx_er
     if(frame == s_tx_frame) ieee_tx_complete_(false);
 }
 static void IRAM_ATTR ieee_tx_sfd_(uint8_t* frame) { (void)frame; }
+static void IRAM_ATTR ieee_energy_done_(int8_t power)
+{
+    poom_scanner_core_ieee802154_energy_done_cb_t callback;
+    void *user;
+    portENTER_CRITICAL_ISR(&s_lock);
+    callback = s_energy_done_cb;
+    user = s_energy_done_user;
+    portEXIT_CRITICAL_ISR(&s_lock);
+    if(callback != NULL)
+    {
+        callback(power, user);
+    }
+}
 #endif
 
 
@@ -868,7 +884,7 @@ static esp_err_t poom_scanner_core_start_wifi_internal_(uint32_t hop_ms)
  * @param[in] hop_ms Parameter passed to the function.
  * @return esp_err_t
  */
-static esp_err_t poom_scanner_core_start_ieee802154_internal_(uint32_t hop_ms)
+static esp_err_t poom_scanner_core_start_ieee802154_internal_(uint32_t hop_ms, bool energy_mode)
 {
 #if defined(CONFIG_IDF_TARGET_ESP32C5) || defined(CONFIG_IDF_TARGET_ESP32C6)
     esp_err_t status;
@@ -886,7 +902,8 @@ static esp_err_t poom_scanner_core_start_ieee802154_internal_(uint32_t hop_ms)
     s_auto_ack_mode = false;
     esp_ieee802154_event_cb_list_t callbacks = {
         .tx_done_cb = ieee_tx_done_, .tx_failed_cb = ieee_tx_failed_,
-        .tx_sfd_done_cb = ieee_tx_sfd_
+        .tx_sfd_done_cb = ieee_tx_sfd_,
+        .ed_done_cb = energy_mode ? ieee_energy_done_ : NULL,
     };
     status = esp_ieee802154_event_callback_list_register(callbacks);
     if(status != ESP_OK) return status;
@@ -918,7 +935,7 @@ static esp_err_t poom_scanner_core_start_ieee802154_internal_(uint32_t hop_ms)
     s_identity_overridden = false;
 
     (void)esp_ieee802154_receive();
-    return poom_scanner_core_start_hop_timer_(hop_ms);
+    return energy_mode ? ESP_OK : poom_scanner_core_start_hop_timer_(hop_ms);
 #else
     (void)hop_ms;
     return ESP_ERR_NOT_SUPPORTED;
@@ -962,8 +979,41 @@ esp_err_t poom_scanner_core_start_ieee802154(uint32_t hop_ms)
 
     poom_scanner_core_reset_stats();
     s_ieee_fixed_channel = 0;
+    s_energy_detect_mode = false;
+    s_energy_done_cb = NULL;
+    s_energy_done_user = NULL;
     s_sc.mode = POOM_SCANNER_CORE_MODE_IEEE802154;
-    ret = poom_scanner_core_start_ieee802154_internal_(hop_ms);
+    ret = poom_scanner_core_start_ieee802154_internal_(hop_ms, false);
+    if(ret != ESP_OK)
+    {
+        (void)poom_scanner_core_stop();
+        return ret;
+    }
+    return ESP_OK;
+}
+
+esp_err_t poom_scanner_core_start_ieee802154_energy(
+    poom_scanner_core_ieee802154_energy_done_cb_t callback,
+    void *user)
+{
+    esp_err_t ret;
+
+    if(callback == NULL)
+    {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if(s_sc.mode != POOM_SCANNER_CORE_MODE_NONE)
+    {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    poom_scanner_core_reset_stats();
+    s_ieee_fixed_channel = 0;
+    s_energy_detect_mode = true;
+    s_energy_done_cb = callback;
+    s_energy_done_user = user;
+    s_sc.mode = POOM_SCANNER_CORE_MODE_IEEE802154;
+    ret = poom_scanner_core_start_ieee802154_internal_(0U, true);
     if(ret != ESP_OK)
     {
         (void)poom_scanner_core_stop();
@@ -991,6 +1041,30 @@ esp_err_t poom_scanner_core_ieee802154_set_channel(uint8_t channel)
     return result;
 #else
     (void)channel; return ESP_ERR_NOT_SUPPORTED;
+#endif
+}
+
+esp_err_t poom_scanner_core_ieee802154_energy_detect(uint32_t symbols)
+{
+#if defined(CONFIG_IDF_TARGET_ESP32C5) || defined(CONFIG_IDF_TARGET_ESP32C6)
+    if(symbols == 0U || !s_energy_detect_mode || s_sc.mode != POOM_SCANNER_CORE_MODE_IEEE802154)
+    {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if(!s_tx_mutex || xSemaphoreTake(s_tx_mutex, pdMS_TO_TICKS(500)) != pdTRUE)
+    {
+        return ESP_ERR_TIMEOUT;
+    }
+    esp_err_t result = ESP_ERR_INVALID_STATE;
+    if(!s_tx_pending && !s_auto_ack_mode)
+    {
+        result = esp_ieee802154_energy_detect(symbols);
+    }
+    xSemaphoreGive(s_tx_mutex);
+    return result;
+#else
+    (void)symbols;
+    return ESP_ERR_NOT_SUPPORTED;
 #endif
 }
 
@@ -1139,6 +1213,12 @@ esp_err_t poom_scanner_core_stop(void)
 
     s_sc.mode = POOM_SCANNER_CORE_MODE_NONE;
 
+    portENTER_CRITICAL(&s_lock);
+    s_energy_detect_mode = false;
+    s_energy_done_cb = NULL;
+    s_energy_done_user = NULL;
+    portEXIT_CRITICAL(&s_lock);
+
     poom_scanner_core_stop_hop_timer_();
 
     if(prev_mode == POOM_SCANNER_CORE_MODE_WIFI)
@@ -1185,6 +1265,7 @@ esp_err_t poom_scanner_core_stop(void)
     }
 
     s_sc.current_channel = 0U;
+    s_ieee_fixed_channel = 0U;
     poom_scanner_core_wifi_air_free_();
     return stop_status;
 }
