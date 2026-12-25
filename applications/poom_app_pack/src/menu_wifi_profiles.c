@@ -854,9 +854,9 @@ static void wifi_prof_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         case WIFI_PROF_SCR_DELETE_CONFIRM:
             if(ev.button == BTN_A)
             {
-                (void)wifi_prof_delete_(s_sel);
+                const esp_err_t status = wifi_prof_delete_(s_sel);
                 if(s_sel > s_profile_count) { s_sel = s_profile_count; }
-                wifi_prof_begin_info_("Deleted");
+                wifi_prof_begin_info_((status == ESP_OK) ? "Deleted" : "Delete failed");
             }
             break;
 

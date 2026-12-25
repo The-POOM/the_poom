@@ -2692,7 +2692,9 @@ static void sa_draw_progress_(const char *title, const char *action)
 #define SA_PAGE_Y0     (15)
 #define SA_PAGE_PITCH  (13)
 
-static char        s_page[SA_PAGE_MAX][SA_PAGE_COLS + 1U];
+/* SA_PAGE_MAX lines; allocated with the session (PSRAM when there is some),
+ * so the page text does not sit in internal RAM while the app is closed. */
+static char      (*s_page)[SA_PAGE_COLS + 1U] = NULL;
 static uint8_t     s_page_n = 0;
 static int         s_page_top = 0;               /* first visible line      */
 static sa_screen_t s_last_drawn = SA_SCR_INFO;   /* resets s_page_top on entry */
@@ -2704,9 +2706,10 @@ static void sa_page_add_(const char *text)
 {
     if (text == NULL || text[0] == '\0')
     {
-        if (s_page_n < SA_PAGE_MAX) { s_page[s_page_n++][0] = '\0'; }
+        if ((s_page != NULL) && (s_page_n < SA_PAGE_MAX)) { s_page[s_page_n++][0] = '\0'; }
         return;
     }
+    if (s_page == NULL) { return; }
     const char *rest = text;
     while (rest != NULL && s_page_n < SA_PAGE_MAX)
     {
@@ -4344,6 +4347,9 @@ static void sa_session_free_(void)
     free(s_ses->profiles);
     free(s_ses);
     s_ses = NULL;
+    s_page_n = 0;
+    heap_caps_free(s_page);
+    s_page = NULL;
 }
 
 /* Allocate the core + side blocks; all-or-nothing. */
@@ -4355,7 +4361,14 @@ static bool sa_session_alloc_(void)
     s_ses->as = (sa_assess_t *)calloc(1, sizeof(sa_assess_t));
     s_ses->nb = (sa_netbuf_t *)calloc(1, sizeof(sa_netbuf_t));
     s_ses->ids = (poom_security_audit_ident_t *)calloc(SA_MAX_HOSTS, sizeof(poom_security_audit_ident_t));
-    if (s_ses->sb == NULL || s_ses->as == NULL || s_ses->nb == NULL || s_ses->ids == NULL)
+    s_page = heap_caps_calloc(SA_PAGE_MAX, sizeof(*s_page), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_page == NULL)
+    {
+        s_page = heap_caps_calloc(SA_PAGE_MAX, sizeof(*s_page), MALLOC_CAP_8BIT);
+    }
+    s_page_n = 0;
+    if (s_ses->sb == NULL || s_ses->as == NULL || s_ses->nb == NULL || s_ses->ids == NULL ||
+        s_page == NULL)
     {
         sa_session_free_();
         return false;
