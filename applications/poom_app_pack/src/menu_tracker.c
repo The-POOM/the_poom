@@ -718,7 +718,17 @@ static void on_button_tracker(const poom_sbus_msg_t* msg, void* user)
 
     button_event_msg_t ev;
     memcpy(&ev, msg->data, sizeof(ev));
-    if (ev.event != BUTTON_SINGLE_CLICK)
+    if(showing_detail && s_editing_alias)
+    {
+        /* Keyboard shortcuts: tap B deletes, hold B goes back, hold A is OK. */
+        const uint8_t kb_key = poom_ui_keyboard_map_event(ev.button, ev.event);
+        if(kb_key == POOM_UI_KEYBOARD_KEY_NONE)
+        {
+            return;
+        }
+        ev.button = kb_key;
+    }
+    else if(ev.event != BUTTON_SINGLE_CLICK)
     {
         return;
     }

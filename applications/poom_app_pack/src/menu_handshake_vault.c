@@ -662,7 +662,17 @@ static void hv2_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         return;
     }
     (void)memcpy(&ev, msg->data, sizeof(ev));
-    if (ev.event != BUTTON_SINGLE_CLICK)
+    if(s_screen == HV2_PASSWORD)
+    {
+        /* Keyboard shortcuts: tap B deletes, hold B goes back, hold A is OK. */
+        const uint8_t kb_key = poom_ui_keyboard_map_event(ev.button, ev.event);
+        if(kb_key == POOM_UI_KEYBOARD_KEY_NONE)
+        {
+            return;
+        }
+        ev.button = kb_key;
+    }
+    else if(ev.event != BUTTON_SINGLE_CLICK)
     {
         return;
     }
