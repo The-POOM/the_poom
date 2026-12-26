@@ -53,6 +53,7 @@
 #include "poom_ui_keyboard.h"
 #include "poom_wifi_ctrl.h"
 #include "poom_wifi_profile_store.h"
+#include "poom_wifi_save_where.h"
 #include "poom_wifi_scanner.h"
 #include "sd_card.h"
 
@@ -153,7 +154,7 @@ typedef enum
     SA_SCR_AUDIT_CONFIRM, /* Full NetAudit: range + estimate, A to start */
     SA_SCR_VULN_EXPOSURES,/* exposure findings of one host (text page)  */
     SA_SCR_DEVICE_INFO,   /* what a host is: identity + open services (page) */
-    SA_SCR_SAVE_CONFIRM,  /* offer to save a freshly-entered network */
+    SA_SCR_SAVE_CONFIRM,  /* save a freshly-entered network? internal / SD / skip */
     SA_SCR_EDB_DOWNLOADING, /* stream Exploit-DB CSV to SD */
     SA_SCR_INFO,          /* transient message                     */
 } sa_screen_t;
@@ -332,6 +333,7 @@ static volatile bool s_audit_cancel = false;     /* sticky across phases */
 
 static sa_screen_t s_screen = SA_SCR_WIFI;
 static sa_screen_t s_info_return = SA_SCR_WIFI;
+static poom_wifi_save_where_t s_save_where; /* shared save-location dialog */
 static char        s_info[22] = {0};
 
 static int  s_sel = 0;              /* generic list selection            */
@@ -524,6 +526,9 @@ static void sa_after_connect_(void)
     s_net_assessed = false;
     if (s_ses->offer_save && !sa_ssid_saved_(s_ses->edit_ssid))
     {
+        /* Shared dialog: internal memory or SD card; B skips saving. */
+        poom_wifi_save_where_begin(&s_save_where, (uint8_t)POOM_WIFI_PROFILE_LOC_INTERNAL,
+                                   "B:SKIP");
         s_screen = SA_SCR_SAVE_CONFIRM;
     }
     else
@@ -2687,7 +2692,9 @@ static void sa_draw_progress_(const char *title, const char *action)
 #define SA_PAGE_Y0     (15)
 #define SA_PAGE_PITCH  (13)
 
-static char        s_page[SA_PAGE_MAX][SA_PAGE_COLS + 1U];
+/* SA_PAGE_MAX lines; allocated with the session (PSRAM when there is some),
+ * so the page text does not sit in internal RAM while the app is closed. */
+static char      (*s_page)[SA_PAGE_COLS + 1U] = NULL;
 static uint8_t     s_page_n = 0;
 static int         s_page_top = 0;               /* first visible line      */
 static sa_screen_t s_last_drawn = SA_SCR_INFO;   /* resets s_page_top on entry */
@@ -2699,9 +2706,10 @@ static void sa_page_add_(const char *text)
 {
     if (text == NULL || text[0] == '\0')
     {
-        if (s_page_n < SA_PAGE_MAX) { s_page[s_page_n++][0] = '\0'; }
+        if ((s_page != NULL) && (s_page_n < SA_PAGE_MAX)) { s_page[s_page_n++][0] = '\0'; }
         return;
     }
+    if (s_page == NULL) { return; }
     const char *rest = text;
     while (rest != NULL && s_page_n < SA_PAGE_MAX)
     {
@@ -3547,14 +3555,7 @@ static void sa_draw_(void)
     }
 
     case SA_SCR_SAVE_CONFIRM:
-        sa_draw_title_("SAVE NETWORK?");
-        poom_arduboy_set_cursor(2, 18);
-        (void)snprintf(l, sizeof(l), "%.20s", s_ses->edit_ssid);
-        (void)poom_arduboy_print(l);
-        poom_arduboy_set_cursor(2, 30);
-        (void)poom_arduboy_print(F("Save to profiles?"));
-        sa_draw_footer_("A:SAVE   B:SKIP");
-        poom_arduboy_display();
+        poom_wifi_save_where_draw(&s_save_where);
         break;
 
     case SA_SCR_EDB_DOWNLOADING:
@@ -4117,15 +4118,7 @@ static void sa_handle_select_(void)
         break; /* A does nothing; B returns */
 
     case SA_SCR_SAVE_CONFIRM:
-        if (sa_profiles_() != NULL)
-        {
-            (void)poom_wifi_profile_store_add_or_update(
-                s_ses->profiles, &s_ses->profile_count, POOM_WIFI_PROFILE_MAX,
-                s_ses->edit_ssid, s_ses->edit_pass);
-        }
-        s_ses->offer_save = false;
-        sa_set_info_("Saved to profiles", SA_SCR_HOSTS);
-        break;
+        break; /* handled by the shared save dialog in sa_button_cb_ */
 
     case SA_SCR_EDB_DOWNLOADING:
         break;
@@ -4136,6 +4129,48 @@ static void sa_handle_select_(void)
 
     default:
         break;
+    }
+}
+
+/* Save offer after joining a new network: save where the user chose, or skip. */
+static void sa_handle_save_where_(uint8_t button)
+{
+    const poom_wifi_save_where_result_t res = poom_wifi_save_where_button(&s_save_where, button);
+    esp_err_t rc = ESP_FAIL;
+    uint8_t loc;
+
+    if (res == POOM_WIFI_SAVE_WHERE_PENDING)
+    {
+        return;
+    }
+    s_ses->offer_save = false;
+    if (res == POOM_WIFI_SAVE_WHERE_CANCEL)
+    {
+        s_screen = SA_SCR_HOSTS; /* skip saving */
+        sa_reset_list_();
+        return;
+    }
+    loc = (res == POOM_WIFI_SAVE_WHERE_SD) ? (uint8_t)POOM_WIFI_PROFILE_LOC_SD
+                                           : (uint8_t)POOM_WIFI_PROFILE_LOC_INTERNAL;
+    if (sa_profiles_() != NULL)
+    {
+        rc = poom_wifi_profile_store_add_or_update(
+            s_ses->profiles, &s_ses->profile_count, POOM_WIFI_PROFILE_MAX,
+            s_ses->edit_ssid, s_ses->edit_pass, loc);
+    }
+    if (rc == ESP_ERR_INVALID_STATE)
+    {
+        sa_set_info_("SD failed: internal", SA_SCR_HOSTS);
+    }
+    else if (rc != ESP_OK)
+    {
+        sa_set_info_("Save failed", SA_SCR_HOSTS);
+    }
+    else
+    {
+        sa_set_info_((loc == (uint8_t)POOM_WIFI_PROFILE_LOC_SD) ? "Saved to SD card"
+                                                                : "Saved to internal",
+                     SA_SCR_HOSTS);
     }
 }
 
@@ -4164,6 +4199,14 @@ static void sa_button_cb_(const poom_sbus_msg_t *msg, void *user)
     if (s_audit_running)
     {
         if (ev.button == BUTTON_B) { sa_handle_back_(); sa_wake_(); }
+        return;
+    }
+
+    /* Save offer: the shared dialog takes every button, B (skip) included. */
+    if (s_screen == SA_SCR_SAVE_CONFIRM)
+    {
+        sa_handle_save_where_(ev.button);
+        sa_wake_();
         return;
     }
 
@@ -4304,6 +4347,9 @@ static void sa_session_free_(void)
     free(s_ses->profiles);
     free(s_ses);
     s_ses = NULL;
+    s_page_n = 0;
+    heap_caps_free(s_page);
+    s_page = NULL;
 }
 
 /* Allocate the core + side blocks; all-or-nothing. */
@@ -4315,7 +4361,14 @@ static bool sa_session_alloc_(void)
     s_ses->as = (sa_assess_t *)calloc(1, sizeof(sa_assess_t));
     s_ses->nb = (sa_netbuf_t *)calloc(1, sizeof(sa_netbuf_t));
     s_ses->ids = (poom_security_audit_ident_t *)calloc(SA_MAX_HOSTS, sizeof(poom_security_audit_ident_t));
-    if (s_ses->sb == NULL || s_ses->as == NULL || s_ses->nb == NULL || s_ses->ids == NULL)
+    s_page = heap_caps_calloc(SA_PAGE_MAX, sizeof(*s_page), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (s_page == NULL)
+    {
+        s_page = heap_caps_calloc(SA_PAGE_MAX, sizeof(*s_page), MALLOC_CAP_8BIT);
+    }
+    s_page_n = 0;
+    if (s_ses->sb == NULL || s_ses->as == NULL || s_ses->nb == NULL || s_ses->ids == NULL ||
+        s_page == NULL)
     {
         sa_session_free_();
         return false;
