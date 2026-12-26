@@ -17,6 +17,12 @@ extern "C" {
  * smoothed RSSI: an on-screen heat meter, a blue->red LED ramp, and a
  * Geiger-counter buzzer that speeds up as the player gets closer.
  *
+ * On the hunting screen (including hunts started from WIFI DETECT, BLE
+ * DETECT and the Wi-Fi observer), holding A on its own for 2 seconds turns
+ * the screen 180 degrees so the antenna end can point away from the user.
+ * The D-pad is swapped to match and the choice is remembered. Leaving the
+ * hunting screen always turns the screen upright again.
+ *
  * @param[in,out] none Not used.
  * @return void
  */
@@ -32,7 +38,8 @@ void app_fox_hunt_wifi_ap(const uint8_t bssid[6], uint8_t channel, const char *n
  * Geiger buzzer as the BLE hunt). While hunting, unicast deauth frames can be
  * sent to the client during explicitly authorised testing. A+UP toggles
  * continuous deauth (OFF by default); A+DOWN sends a short manual burst.
- * UP/DOWN adjust audio volume and LEFT/RIGHT adjust LED brightness.
+ * UP/DOWN adjust audio volume and LEFT/RIGHT adjust LED brightness, in 10%
+ * steps. Holding A alone for 2 s turns the screen 180 degrees.
  *
  * @param[in] ap_bssid   BSSID of the AP the client is associated to.
  * @param[in] channel    Primary channel of that AP.
