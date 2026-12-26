@@ -243,6 +243,7 @@ set(POOM_APPLICATION_DIRS
     ${CMAKE_SOURCE_DIR}/applications/poom_wifi_spam
     ${CMAKE_SOURCE_DIR}/applications/poom_wii
     ${CMAKE_SOURCE_DIR}/applications/poom_wifi_arp
+    ${CMAKE_SOURCE_DIR}/applications/poom_ir_aircon
 )
 
 set(POOM_DRIVER_DIRS
