@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -156,6 +157,8 @@ typedef enum
     MENU_NFC_STATE_AMIIBO_ACTIONS,
     MENU_NFC_STATE_AMIIBO_KEYBOARD,
     MENU_NFC_STATE_AMIIBO_LIST,
+    MENU_NFC_STATE_AMIIBO_SEARCH_KB,
+    MENU_NFC_STATE_AMIIBO_SEARCHING,
     MENU_NFC_STATE_AMIIBO_SYNCING,
     MENU_NFC_STATE_EMULATE_LIST,
     MENU_NFC_STATE_EMULATE_SOURCE,
@@ -195,6 +198,7 @@ static bool s_menu_nfc_mifare_read_requested = false;
 static volatile bool s_menu_nfc_t2t_read_active = false;
 static bool s_menu_nfc_t2t_read_requested = false;
 static bool s_menu_nfc_restore_requested = false;
+static volatile bool s_menu_nfc_amiibo_search_requested = false;
 static TaskHandle_t s_menu_nfc_ui_task = NULL;
 static char s_menu_nfc_sbus_user[] = "menu_nfc";
 static bool s_menu_nfc_input_dirty = false;
@@ -293,6 +297,43 @@ typedef enum
     MENU_NFC_AMIIBO_COUNT,
 } menu_nfc_amiibo_option_t;
 
+/* USE AMIIBO browses nfc/MyAmiibo and any folders inside it. */
+#define MENU_NFC_AMIIBO_LIST_MAX (128U)
+#define MENU_NFC_AMIIBO_PATH_MAX (128U)
+/* The emulator keeps the full SD path in a 128-byte buffer. */
+#define MENU_NFC_AMIIBO_EMU_PATH_MAX (128U)
+#define MENU_NFC_AMIIBO_TITLE_CHARS (13U)
+#define MENU_NFC_AMIIBO_ROW_CHARS (19U)
+/* USE AMIIBO list rows: same layout as poom_ui_list_draw(). */
+#define MENU_NFC_AMIIBO_VISIBLE_ROWS (5)
+#define MENU_NFC_AMIIBO_LIST_Y0 (12)
+#define MENU_NFC_AMIIBO_ROW_STEP (9)
+/* Search looks this many folder levels below the folder it starts in. */
+#define MENU_NFC_AMIIBO_SEARCH_DEPTH (4U)
+#define MENU_NFC_AMIIBO_SEARCH_DIRS_MAX (48U)
+#define MENU_NFC_AMIIBO_QUERY_MAX (33U)
+/* NFC > EMULATE > SD browses saved tags in /nfc with the same list. Older
+ * dumps in /nfc_dumps show up as a folder at the top. */
+#define MENU_NFC_TAGS_DIR "/nfc"
+#define MENU_NFC_TAGS_LEGACY_DIR "/nfc_dumps"
+/* Favourites: one SD path per line (e.g. /nfc/Work/Badge.nfc), shared by
+ * USE AMIIBO and the tag list, so it can be edited on a PC. */
+#define MENU_NFC_FAV_DIR "/poom"
+#define MENU_NFC_FAV_FILE MENU_NFC_FAV_DIR "/nfc_favourites.txt"
+#define MENU_NFC_FAV_TMP_FILE MENU_NFC_FAV_DIR "/nfc_favourites.tmp"
+#define MENU_NFC_FAV_MAX (48U)
+
+typedef struct
+{
+    char name[64];                          /* name shown in the list */
+    char file[MENU_NFC_AMIIBO_PATH_MAX];    /* SD name, relative to dir */
+    bool folder;
+    bool search;                            /* the "Search..." row */
+    bool favs_row;                          /* the "Favourites" row */
+    bool fav;                               /* starred */
+    bool missing;                           /* favourite no longer on the SD card */
+} menu_nfc_amiibo_entry_t;
+
 typedef struct
 {
     poom_ui_keyboard_t keyboard;
@@ -302,6 +343,17 @@ typedef struct
     uint8_t result_sel;
     bool catalog_available;
     uint32_t scroll_started_ms;
+    char dir[MENU_NFC_AMIIBO_PATH_MAX];     /* folder shown by USE AMIIBO */
+    menu_nfc_amiibo_entry_t* list;          /* folders first, then Amiibo */
+    uint16_t list_count;
+    int16_t list_sel;
+    int16_t list_scroll;
+    char query[MENU_NFC_AMIIBO_QUERY_MAX];  /* last search text */
+    bool results;                           /* list holds search results */
+    bool tags_mode;                         /* browsing saved NFC tags, not Amiibo */
+    bool favs_view;                         /* list holds the favourites */
+    char (*favs)[MENU_NFC_AMIIBO_EMU_PATH_MAX]; /* starred SD paths, in starred order */
+    uint8_t fav_count;
 } menu_nfc_amiibo_ctx_t;
 
 /* Amiibo UI memory exists only while this submenu is open. */
@@ -1334,6 +1386,13 @@ static bool menu_nfc_amiibo_ctx_acquire_(void)
 
 static void menu_nfc_amiibo_ctx_release_(void)
 {
+    if(s_amiibo != NULL)
+    {
+        free(s_amiibo->list);
+        s_amiibo->list = NULL;
+        free(s_amiibo->favs);
+        s_amiibo->favs = NULL;
+    }
     free(s_amiibo);
     s_amiibo = NULL;
 }
@@ -1521,16 +1580,69 @@ static esp_err_t menu_nfc_amiibo_save_(void)
         &s_scan_dump, MENU_NFC_AMIIBO_DIR, s_amiibo->name, rel_path, sizeof(rel_path));
 }
 
-static void menu_nfc_amiibo_load_files_(void)
+/** Top folder of the list: nfc/MyAmiibo, or /nfc for saved tags. */
+static const char* menu_nfc_amiibo_root_(void)
 {
-    DIR* dir;
-    struct dirent* ent;
-    const char* dir_rel = MENU_NFC_AMIIBO_DIR;
-    const size_t prefix_len = strlen(dir_rel);
+    return ((s_amiibo != NULL) && s_amiibo->tags_mode) ? MENU_NFC_TAGS_DIR : MENU_NFC_AMIIBO_DIR;
+}
 
-    s_sd_dump_count = 0;
-    s_sd_dump_selected = 0;
-    s_sd_dump_scroll = 0;
+static bool menu_nfc_amiibo_in_subfolder_(void)
+{
+    return (s_amiibo != NULL) && (strcmp(s_amiibo->dir, menu_nfc_amiibo_root_()) != 0);
+}
+
+/**
+ * @brief SD path of a list entry, from the SD root (e.g. /nfc/Work/Badge.nfc).
+ *
+ * An entry file that starts with '/' is already from the SD root (favourites,
+ * the /nfc_dumps folder, and search results found there).
+ *
+ * @return Length written, or -1 if it does not fit.
+ */
+static int menu_nfc_amiibo_entry_path_(const menu_nfc_amiibo_entry_t* entry, char* out, size_t out_len)
+{
+    const int n = (entry->file[0] == '/') ?
+                  snprintf(out, out_len, "%s", entry->file) :
+                  snprintf(out, out_len, "%s/%s", s_amiibo->dir, entry->file);
+    return ((n <= 0) || ((size_t)n >= out_len)) ? -1 : n;
+}
+
+static int menu_nfc_fav_find_(const char* path)
+{
+    if((s_amiibo == NULL) || (s_amiibo->favs == NULL))
+    {
+        return -1;
+    }
+    for(uint8_t i = 0U; i < s_amiibo->fav_count; i++)
+    {
+        if(strcmp(s_amiibo->favs[i], path) == 0)
+        {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+/** Reads the favourites file. A missing file means no favourites. */
+static void menu_nfc_fav_load_(void)
+{
+    char line[MENU_NFC_AMIIBO_EMU_PATH_MAX + 2U];
+    FILE* file;
+
+    if(s_amiibo == NULL)
+    {
+        return;
+    }
+    s_amiibo->fav_count = 0U;
+    if(s_amiibo->favs == NULL)
+    {
+        s_amiibo->favs = heap_caps_calloc(MENU_NFC_FAV_MAX, sizeof(s_amiibo->favs[0]),
+                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if(s_amiibo->favs == NULL)
+        {
+            return;
+        }
+    }
     if(sd_card_is_not_mounted())
     {
         sd_card_begin();
@@ -1539,49 +1651,721 @@ static void menu_nfc_amiibo_load_files_(void)
             return;
         }
     }
-    dir = opendir(SD_CARD_PATH MENU_NFC_AMIIBO_DIR);
+    file = fopen(SD_CARD_PATH MENU_NFC_FAV_FILE, "r");
+    if(file == NULL)
+    {
+        return;
+    }
+    while((fgets(line, sizeof(line), file) != NULL) && (s_amiibo->fav_count < MENU_NFC_FAV_MAX))
+    {
+        size_t len = strlen(line);
+        if((strchr(line, '\n') == NULL) && !feof(file))
+        {
+            /* Skip the rest of an over-long line instead of keeping a cut path. */
+            int c;
+            do { c = fgetc(file); } while((c != '\n') && (c != EOF));
+            continue;
+        }
+        while((len > 0U) && ((line[len - 1U] == '\n') || (line[len - 1U] == '\r') ||
+                             (line[len - 1U] == ' ') || (line[len - 1U] == '\t')))
+        {
+            line[--len] = '\0';
+        }
+        if((line[0] != '/') || (len >= sizeof(s_amiibo->favs[0])) ||
+           (menu_nfc_fav_find_(line) >= 0))
+        {
+            continue;
+        }
+        (void)memcpy(s_amiibo->favs[s_amiibo->fav_count], line, len + 1U);
+        s_amiibo->fav_count++;
+    }
+    (void)fclose(file);
+}
+
+/** Writes the favourites file (to a temporary file first, then renames it). */
+static bool menu_nfc_fav_save_(void)
+{
+    FILE* file;
+    bool ok = true;
+
+    if((s_amiibo == NULL) || (s_amiibo->favs == NULL))
+    {
+        return false;
+    }
+    (void)sd_card_create_dir(MENU_NFC_FAV_DIR);
+    file = fopen(SD_CARD_PATH MENU_NFC_FAV_TMP_FILE, "w");
+    if(file == NULL)
+    {
+        return false;
+    }
+    if(fputs("# POOM NFC favourites: one SD path per line\n", file) < 0)
+    {
+        ok = false;
+    }
+    for(uint8_t i = 0U; ok && (i < s_amiibo->fav_count); i++)
+    {
+        ok = (fprintf(file, "%s\n", s_amiibo->favs[i]) > 0);
+    }
+    if(fclose(file) != 0)
+    {
+        ok = false;
+    }
+    if(ok)
+    {
+        (void)unlink(SD_CARD_PATH MENU_NFC_FAV_FILE);
+        ok = (rename(SD_CARD_PATH MENU_NFC_FAV_TMP_FILE, SD_CARD_PATH MENU_NFC_FAV_FILE) == 0);
+    }
+    if(!ok)
+    {
+        (void)unlink(SD_CARD_PATH MENU_NFC_FAV_TMP_FILE);
+    }
+    return ok;
+}
+
+/** Marks the starred entries in the list. */
+static void menu_nfc_fav_mark_list_(void)
+{
+    char path[MENU_NFC_AMIIBO_EMU_PATH_MAX];
+
+    for(uint16_t i = 0U; i < s_amiibo->list_count; i++)
+    {
+        menu_nfc_amiibo_entry_t* entry = &s_amiibo->list[i];
+        entry->fav = !entry->folder && !entry->search && !entry->favs_row &&
+                     (menu_nfc_amiibo_entry_path_(entry, path, sizeof(path)) > 0) &&
+                     (menu_nfc_fav_find_(path) >= 0);
+    }
+}
+
+/* Folders first, then Amiibo, each in name order ignoring case. */
+static int menu_nfc_amiibo_entry_cmp_(const void* a, const void* b)
+{
+    const menu_nfc_amiibo_entry_t* ea = (const menu_nfc_amiibo_entry_t*)a;
+    const menu_nfc_amiibo_entry_t* eb = (const menu_nfc_amiibo_entry_t*)b;
+    if(ea->folder != eb->folder)
+    {
+        return ea->folder ? -1 : 1;
+    }
+    const int cmp = strcasecmp(ea->name, eb->name);
+    return (cmp != 0) ? cmp : strcmp(ea->file, eb->file);
+}
+
+static bool menu_nfc_amiibo_is_dir_(const char* abs_dir, const struct dirent* ent)
+{
+    if(ent->d_type == DT_DIR)
+    {
+        return true;
+    }
+    if(ent->d_type != DT_UNKNOWN)
+    {
+        return false;
+    }
+    char abs_path[MENU_NFC_AMIIBO_PATH_MAX * 2U];
+    struct stat st;
+    const int n = snprintf(abs_path, sizeof(abs_path), "%s/%s", abs_dir, ent->d_name);
+    if((n <= 0) || ((size_t)n >= sizeof(abs_path)))
+    {
+        return false;
+    }
+    return (stat(abs_path, &st) == 0) && S_ISDIR(st.st_mode);
+}
+
+/**
+ * @brief Puts the "Search..." row at the top of the list.
+ *
+ * The cursor starts on the first entry under it, so UP reaches the row.
+ */
+static void menu_nfc_amiibo_add_search_row_(void)
+{
+    menu_nfc_amiibo_entry_t* first;
+
+    if((s_amiibo == NULL) || (s_amiibo->list == NULL) ||
+       (s_amiibo->list_count >= MENU_NFC_AMIIBO_LIST_MAX))
+    {
+        return;
+    }
+    (void)memmove(&s_amiibo->list[1], &s_amiibo->list[0],
+                  (size_t)s_amiibo->list_count * sizeof(s_amiibo->list[0]));
+    first = &s_amiibo->list[0];
+    (void)memset(first, 0, sizeof(*first));
+    (void)snprintf(first->name, sizeof(first->name), "Search...");
+    first->search = true;
+    s_amiibo->list_count++;
+    s_amiibo->list_sel = (s_amiibo->list_count > 1U) ? 1 : 0;
+}
+
+/**
+ * @brief Case-insensitive "contains" check. '_' counts as a space.
+ */
+static bool menu_nfc_amiibo_name_matches_(const char* name, const char* query)
+{
+    const size_t qlen = strlen(query);
+
+    if(qlen == 0U)
+    {
+        return false;
+    }
+    for(const char* p = name; *p != '\0'; p++)
+    {
+        size_t i = 0U;
+        while((i < qlen) && (p[i] != '\0'))
+        {
+            char a = (char)tolower((unsigned char)p[i]);
+            char b = (char)tolower((unsigned char)query[i]);
+            if(a == '_')
+            {
+                a = ' ';
+            }
+            if(b == '_')
+            {
+                b = ' ';
+            }
+            if(a != b)
+            {
+                break;
+            }
+            i++;
+        }
+        if(i == qlen)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * @brief Searches the current folder and the folders inside it.
+ *
+ * Walks folders one at a time (no recursion) and fills the list with every
+ * folder and Amiibo whose name contains the query. Entry paths are relative
+ * to the current folder, so opening a result works like opening a list row.
+ * Only reads the SD card.
+ */
+static void menu_nfc_amiibo_search_(void)
+{
+    typedef struct
+    {
+        char path[MENU_NFC_AMIIBO_PATH_MAX];    /* relative to dir, "" = dir */
+        uint8_t depth;
+    } search_dir_t;
+    search_dir_t* dirs;
+    uint16_t dir_count = 1U;
+    char abs_dir[sizeof(SD_CARD_PATH) + (MENU_NFC_AMIIBO_PATH_MAX * 2U)];
+
+    if((s_amiibo == NULL) || (s_amiibo->list == NULL))
+    {
+        return;
+    }
+    s_amiibo->list_count = 0U;
+    s_amiibo->list_sel = 0;
+    s_amiibo->list_scroll = 0;
+    s_amiibo->results = true;
+    s_amiibo->scroll_started_ms = menu_nfc_now_ms_();
+
+    dirs = (search_dir_t*)heap_caps_calloc(MENU_NFC_AMIIBO_SEARCH_DIRS_MAX, sizeof(search_dir_t),
+                                           MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if((dirs != NULL) && s_amiibo->tags_mode && !menu_nfc_amiibo_in_subfolder_())
+    {
+        /* From the top of the tag list, also search the older /nfc_dumps folder. */
+        (void)snprintf(dirs[dir_count].path, sizeof(dirs[dir_count].path), "%s",
+                       MENU_NFC_TAGS_LEGACY_DIR);
+        dir_count++;
+    }
+    if(dirs != NULL)
+    {
+        for(uint16_t d = 0U; d < dir_count; d++)
+        {
+            DIR* dir;
+            struct dirent* ent;
+            const search_dir_t* cur = &dirs[d];
+            int n = (cur->path[0] == '/') ?
+                    snprintf(abs_dir, sizeof(abs_dir), "%s%s", SD_CARD_PATH, cur->path) :
+                    snprintf(abs_dir, sizeof(abs_dir), "%s%s%s%s", SD_CARD_PATH, s_amiibo->dir,
+                             (cur->path[0] != '\0') ? "/" : "", cur->path);
+
+            if((n <= 0) || ((size_t)n >= sizeof(abs_dir)))
+            {
+                continue;
+            }
+            dir = opendir(abs_dir);
+            if(dir == NULL)
+            {
+                continue;
+            }
+            while(((ent = readdir(dir)) != NULL) &&
+                  (s_amiibo->list_count < (MENU_NFC_AMIIBO_LIST_MAX - 1U)))
+            {
+                const size_t name_len = strlen(ent->d_name);
+                menu_nfc_amiibo_entry_t* entry = &s_amiibo->list[s_amiibo->list_count];
+                char child[MENU_NFC_AMIIBO_PATH_MAX];
+                char shown[sizeof(entry->name)];
+                bool folder;
+
+                if(ent->d_name[0] == '.')
+                {
+                    continue;
+                }
+                n = snprintf(child, sizeof(child), "%s%s%s", cur->path,
+                             (cur->path[0] != '\0') ? "/" : "", ent->d_name);
+                if((n <= 0) || ((size_t)n >= sizeof(child)))
+                {
+                    continue;
+                }
+                folder = menu_nfc_amiibo_is_dir_(abs_dir, ent);
+                if(!folder && ((name_len < 5U) || !menu_nfc_path_has_ext_(ent->d_name, ".nfc")))
+                {
+                    continue;
+                }
+                {
+                    const size_t len = folder ? name_len : (name_len - 4U);
+                    const size_t copy_len = (len < (sizeof(shown) - 1U)) ? len : (sizeof(shown) - 1U);
+                    (void)memcpy(shown, ent->d_name, copy_len);
+                    shown[copy_len] = '\0';
+                }
+                if(!folder)
+                {
+                    for(char* c = shown; *c != '\0'; c++)
+                    {
+                        if(*c == '_')
+                        {
+                            *c = ' ';
+                        }
+                    }
+                }
+                if(menu_nfc_amiibo_name_matches_(shown, s_amiibo->query))
+                {
+                    (void)memset(entry, 0, sizeof(*entry));
+                    (void)memcpy(entry->name, shown, strlen(shown) + 1U);
+                    (void)memcpy(entry->file, child, (size_t)n + 1U);
+                    entry->folder = folder;
+                    s_amiibo->list_count++;
+                }
+                if(folder && (cur->depth < MENU_NFC_AMIIBO_SEARCH_DEPTH) &&
+                   (dir_count < MENU_NFC_AMIIBO_SEARCH_DIRS_MAX))
+                {
+                    (void)memcpy(dirs[dir_count].path, child, (size_t)n + 1U);
+                    dirs[dir_count].depth = (uint8_t)(cur->depth + 1U);
+                    dir_count++;
+                }
+            }
+            (void)closedir(dir);
+        }
+        heap_caps_free(dirs);
+    }
+    if(s_amiibo->list_count > 1U)
+    {
+        qsort(s_amiibo->list, s_amiibo->list_count, sizeof(s_amiibo->list[0]),
+              menu_nfc_amiibo_entry_cmp_);
+    }
+    menu_nfc_amiibo_add_search_row_();
+    menu_nfc_fav_mark_list_();
+}
+
+/**
+ * @brief Lists the folders and .nfc files in the current Amiibo folder.
+ *
+ * Only reads the SD card. @p select_file, when given, picks the entry with
+ * that SD name (used to land back on a folder after going up).
+ */
+static void menu_nfc_amiibo_load_files_(const char* select_file)
+{
+    DIR* dir;
+    struct dirent* ent;
+    char abs_dir[sizeof(SD_CARD_PATH) + MENU_NFC_AMIIBO_PATH_MAX];
+
+    if(s_amiibo == NULL)
+    {
+        return;
+    }
+    if(s_amiibo->dir[0] == '\0')
+    {
+        (void)snprintf(s_amiibo->dir, sizeof(s_amiibo->dir), "%s", menu_nfc_amiibo_root_());
+    }
+    s_amiibo->list_count = 0U;
+    s_amiibo->list_sel = 0;
+    s_amiibo->list_scroll = 0;
+    s_amiibo->results = false;
+    s_amiibo->favs_view = false;
+    s_amiibo->scroll_started_ms = menu_nfc_now_ms_();
+    if(s_amiibo->list == NULL)
+    {
+        s_amiibo->list = (menu_nfc_amiibo_entry_t*)heap_caps_calloc(
+            MENU_NFC_AMIIBO_LIST_MAX, sizeof(menu_nfc_amiibo_entry_t),
+            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if(s_amiibo->list == NULL)
+        {
+            return;
+        }
+    }
+    if(sd_card_is_not_mounted())
+    {
+        sd_card_begin();
+        if(sd_card_mount() != ESP_OK)
+        {
+            return;
+        }
+    }
+    (void)snprintf(abs_dir, sizeof(abs_dir), "%s%s", SD_CARD_PATH, s_amiibo->dir);
+    dir = opendir(abs_dir);
     if(dir == NULL)
     {
         return;
     }
-    while((ent = readdir(dir)) != NULL)
+    /* One slot stays free for the Search row. */
+    while(((ent = readdir(dir)) != NULL) &&
+          (s_amiibo->list_count < (MENU_NFC_AMIIBO_LIST_MAX - 1U)))
     {
         const size_t name_len = strlen(ent->d_name);
-        char rel_path[96];
-        char display_name[MENU_NFC_SD_NAME_MAX];
-        if((ent->d_name[0] == '.') || (name_len < 5U) ||
-           !menu_nfc_path_has_ext_(ent->d_name, ".nfc") ||
-           ((prefix_len + name_len + 2U) > sizeof(rel_path)))
+        menu_nfc_amiibo_entry_t* entry = &s_amiibo->list[s_amiibo->list_count];
+        bool folder;
+
+        if((ent->d_name[0] == '.') || (name_len >= sizeof(entry->file)))
         {
             continue;
         }
-        (void)memcpy(rel_path, dir_rel, prefix_len);
-        rel_path[prefix_len] = '/';
-        (void)memcpy(&rel_path[prefix_len + 1U], ent->d_name, name_len);
-        rel_path[prefix_len + 1U + name_len] = '\0';
-        const size_t display_len = (name_len - 4U < sizeof(display_name) - 1U) ?
-                                   name_len - 4U : sizeof(display_name) - 1U;
-        (void)memcpy(display_name, ent->d_name, display_len);
-        display_name[display_len] = '\0';
-        for(size_t i = 0U; i < display_len; i++)
+        folder = menu_nfc_amiibo_is_dir_(abs_dir, ent);
+        if(!folder && ((name_len < 5U) || !menu_nfc_path_has_ext_(ent->d_name, ".nfc")))
         {
-            if(display_name[i] == '_')
+            continue;
+        }
+        (void)memset(entry, 0, sizeof(*entry));
+        (void)memcpy(entry->file, ent->d_name, name_len + 1U);
+        entry->folder = folder;
+        {
+            const size_t shown = folder ? name_len : (name_len - 4U);
+            const size_t copy_len = (shown < (sizeof(entry->name) - 1U)) ?
+                                    shown : (sizeof(entry->name) - 1U);
+            (void)memcpy(entry->name, ent->d_name, copy_len);
+            entry->name[copy_len] = '\0';
+        }
+        if(!folder)
+        {
+            for(char* c = entry->name; *c != '\0'; c++)
             {
-                display_name[i] = ' ';
+                if(*c == '_')
+                {
+                    *c = ' ';
+                }
             }
         }
-        menu_nfc_sd_add_item_(display_name, rel_path, MENU_NFC_SD_ITEM_NFC_DUMP);
+        s_amiibo->list_count++;
     }
     (void)closedir(dir);
-    if(s_sd_dump_count > 1)
+    if(s_amiibo->tags_mode && !menu_nfc_amiibo_in_subfolder_() &&
+       (s_amiibo->list_count < (MENU_NFC_AMIIBO_LIST_MAX - 2U)))
     {
-        qsort(s_sd_dump_files, (size_t)s_sd_dump_count, sizeof(s_sd_dump_files[0]),
-              menu_nfc_sd_dump_cmp_);
+        /* Older dumps live in /nfc_dumps, outside /nfc: show it as a folder. */
+        struct stat st;
+        if((stat(SD_CARD_PATH MENU_NFC_TAGS_LEGACY_DIR, &st) == 0) && S_ISDIR(st.st_mode))
+        {
+            menu_nfc_amiibo_entry_t* entry = &s_amiibo->list[s_amiibo->list_count];
+            (void)memset(entry, 0, sizeof(*entry));
+            (void)snprintf(entry->name, sizeof(entry->name), "%s", MENU_NFC_TAGS_LEGACY_DIR + 1);
+            (void)snprintf(entry->file, sizeof(entry->file), "%s", MENU_NFC_TAGS_LEGACY_DIR);
+            entry->folder = true;
+            s_amiibo->list_count++;
+        }
     }
-    if(s_amiibo != NULL)
+    if(s_amiibo->list_count > 1U)
     {
-        s_amiibo->scroll_started_ms = menu_nfc_now_ms_();
+        qsort(s_amiibo->list, s_amiibo->list_count, sizeof(s_amiibo->list[0]),
+              menu_nfc_amiibo_entry_cmp_);
     }
+    if(!menu_nfc_amiibo_in_subfolder_() && (s_amiibo->fav_count > 0U) &&
+       (s_amiibo->list_count < (MENU_NFC_AMIIBO_LIST_MAX - 1U)))
+    {
+        /* The Favourites row goes first, under the Search row. */
+        (void)memmove(&s_amiibo->list[1], &s_amiibo->list[0],
+                      (size_t)s_amiibo->list_count * sizeof(s_amiibo->list[0]));
+        (void)memset(&s_amiibo->list[0], 0, sizeof(s_amiibo->list[0]));
+        (void)snprintf(s_amiibo->list[0].name, sizeof(s_amiibo->list[0].name), "Favourites");
+        s_amiibo->list[0].favs_row = true;
+        s_amiibo->list_count++;
+    }
+    if(s_amiibo->list_count > 0U)
+    {
+        menu_nfc_amiibo_add_search_row_();
+    }
+    menu_nfc_fav_mark_list_();
+    if(select_file != NULL)
+    {
+        for(uint16_t i = 0U; i < s_amiibo->list_count; i++)
+        {
+            const char* file = s_amiibo->list[i].file;
+            if(s_amiibo->list[i].folder &&
+               ((strcmp(file, select_file) == 0) ||
+                ((file[0] == '/') && (strcmp(file + 1, select_file) == 0))))
+            {
+                s_amiibo->list_sel = (int16_t)i;
+                break;
+            }
+        }
+    }
+}
+
+/**
+ * @brief Fills the list with the favourites, in the order they were starred.
+ *
+ * Favourites that are no longer on the SD card stay listed as missing, so
+ * they can be unstarred.
+ */
+static void menu_nfc_fav_load_view_(void)
+{
+    if((s_amiibo == NULL) || (s_amiibo->list == NULL))
+    {
+        return;
+    }
+    s_amiibo->list_count = 0U;
+    s_amiibo->list_sel = 0;
+    s_amiibo->list_scroll = 0;
+    s_amiibo->results = false;
+    s_amiibo->favs_view = true;
+    s_amiibo->scroll_started_ms = menu_nfc_now_ms_();
+    for(uint8_t i = 0U; (i < s_amiibo->fav_count) && (s_amiibo->list_count < MENU_NFC_AMIIBO_LIST_MAX); i++)
+    {
+        menu_nfc_amiibo_entry_t* entry = &s_amiibo->list[s_amiibo->list_count];
+        const char* path = s_amiibo->favs[i];
+        const char* base = strrchr(path, '/');
+        char abs_path[sizeof(SD_CARD_PATH) + MENU_NFC_AMIIBO_EMU_PATH_MAX];
+        struct stat st;
+        size_t len;
+
+        base = (base != NULL) ? (base + 1) : path;
+        len = strlen(base);
+        if(menu_nfc_path_has_ext_(base, ".nfc") && (len > 4U))
+        {
+            len -= 4U;
+        }
+        if(len >= sizeof(entry->name))
+        {
+            len = sizeof(entry->name) - 1U;
+        }
+        (void)memset(entry, 0, sizeof(*entry));
+        (void)memcpy(entry->name, base, len);
+        entry->name[len] = '\0';
+        for(char* c = entry->name; *c != '\0'; c++)
+        {
+            if(*c == '_')
+            {
+                *c = ' ';
+            }
+        }
+        (void)snprintf(entry->file, sizeof(entry->file), "%s", path);
+        entry->fav = true;
+        (void)snprintf(abs_path, sizeof(abs_path), "%s%s", SD_CARD_PATH, path);
+        entry->missing = (stat(abs_path, &st) != 0);
+        s_amiibo->list_count++;
+    }
+}
+
+/**
+ * @brief Hold A stars or unstars the selected tag or Amiibo.
+ *
+ * In the Favourites list, unstarring takes the entry off the list.
+ */
+static void menu_nfc_fav_toggle_selected_(void)
+{
+    char path[MENU_NFC_AMIIBO_EMU_PATH_MAX];
+    menu_nfc_amiibo_entry_t* entry;
+    int idx;
+
+    if((s_amiibo == NULL) || (s_amiibo->list == NULL) || (s_amiibo->favs == NULL) ||
+       (s_amiibo->list_sel < 0) || (s_amiibo->list_sel >= (int16_t)s_amiibo->list_count))
+    {
+        return;
+    }
+    entry = &s_amiibo->list[s_amiibo->list_sel];
+    if(entry->folder || entry->search || entry->favs_row ||
+       (menu_nfc_amiibo_entry_path_(entry, path, sizeof(path)) < 0))
+    {
+        return;
+    }
+    idx = menu_nfc_fav_find_(path);
+    if(idx >= 0)
+    {
+        (void)memmove(&s_amiibo->favs[idx], &s_amiibo->favs[idx + 1],
+                      (size_t)(s_amiibo->fav_count - (uint8_t)idx - 1U) * sizeof(s_amiibo->favs[0]));
+        s_amiibo->fav_count--;
+    }
+    else if(s_amiibo->fav_count >= MENU_NFC_FAV_MAX)
+    {
+        menu_nfc_set_info_return_("Favourites full", "Unstar one first", MENU_NFC_STATE_AMIIBO_LIST);
+        return;
+    }
+    else
+    {
+        (void)memcpy(s_amiibo->favs[s_amiibo->fav_count], path, strlen(path) + 1U);
+        s_amiibo->fav_count++;
+    }
+    if(!menu_nfc_fav_save_())
+    {
+        menu_nfc_fav_load_();
+        menu_nfc_set_info_return_("Save failed", "Check SD card", MENU_NFC_STATE_AMIIBO_LIST);
+        return;
+    }
+    if(s_amiibo->favs_view)
+    {
+        const int16_t sel = s_amiibo->list_sel;
+        menu_nfc_fav_load_view_();
+        s_amiibo->list_sel = (sel < (int16_t)s_amiibo->list_count) ? sel :
+                             (int16_t)(s_amiibo->list_count - 1);
+        if(s_amiibo->list_sel < 0)
+        {
+            s_amiibo->list_sel = 0;
+        }
+        return;
+    }
+    entry->fav = (idx < 0);
+}
+
+/** Goes up one folder, landing on the folder we came from. */
+static void menu_nfc_amiibo_go_up_(void)
+{
+    char child[MENU_NFC_AMIIBO_PATH_MAX];
+    char* slash;
+
+    if(!menu_nfc_amiibo_in_subfolder_())
+    {
+        return;
+    }
+    slash = strrchr(s_amiibo->dir, '/');
+    if(slash == NULL)
+    {
+        return;
+    }
+    (void)snprintf(child, sizeof(child), "%s", slash + 1);
+    *slash = '\0';
+    if(strncmp(s_amiibo->dir, menu_nfc_amiibo_root_(), strlen(menu_nfc_amiibo_root_())) != 0)
+    {
+        /* Left a folder outside the root (/nfc_dumps): go back to the root. */
+        (void)snprintf(s_amiibo->dir, sizeof(s_amiibo->dir), "%s", menu_nfc_amiibo_root_());
+    }
+    menu_nfc_amiibo_load_files_(child);
+}
+
+static void menu_nfc_emu_start_mful_image_(const char *rel_path, menu_nfc_state_t fail_return_state);
+static bool menu_nfc_sd_file_has_page_dump_(const char *rel_path);
+
+/** A opens the selected folder, or starts the selected Amiibo. */
+/* Left/Right jump a whole screen of rows. The highlight keeps its row on
+ * screen and stops at the first or last entry. */
+static void menu_nfc_amiibo_page_(bool forward)
+{
+    const int count = (s_amiibo != NULL) ? (int)s_amiibo->list_count : 0;
+    int sel;
+    int scroll;
+    int max_scroll;
+
+    if(count <= 0)
+    {
+        return;
+    }
+    sel = s_amiibo->list_sel;
+    scroll = s_amiibo->list_scroll;
+    max_scroll = (count > MENU_NFC_AMIIBO_VISIBLE_ROWS) ? (count - MENU_NFC_AMIIBO_VISIBLE_ROWS) : 0;
+
+    if(forward)
+    {
+        if(scroll >= max_scroll)
+        {
+            sel = count - 1;
+        }
+        else
+        {
+            scroll += MENU_NFC_AMIIBO_VISIBLE_ROWS;
+            if(scroll > max_scroll) scroll = max_scroll;
+            sel += MENU_NFC_AMIIBO_VISIBLE_ROWS;
+            if(sel > (count - 1)) sel = count - 1;
+        }
+    }
+    else
+    {
+        if(scroll <= 0)
+        {
+            sel = 0;
+        }
+        else
+        {
+            scroll -= MENU_NFC_AMIIBO_VISIBLE_ROWS;
+            if(scroll < 0) scroll = 0;
+            sel -= MENU_NFC_AMIIBO_VISIBLE_ROWS;
+            if(sel < 0) sel = 0;
+        }
+    }
+    if(sel < scroll) sel = scroll;
+    if(sel >= (scroll + MENU_NFC_AMIIBO_VISIBLE_ROWS)) sel = scroll + MENU_NFC_AMIIBO_VISIBLE_ROWS - 1;
+    if(sel > (count - 1)) sel = count - 1;
+
+    s_amiibo->list_sel = (int16_t)sel;
+    s_amiibo->list_scroll = (int16_t)scroll;
+    s_amiibo->scroll_started_ms = menu_nfc_now_ms_();
+}
+
+static void menu_nfc_amiibo_open_selected_(void)
+{
+    char rel_path[MENU_NFC_AMIIBO_PATH_MAX * 2U];
+    const menu_nfc_amiibo_entry_t* entry;
+    int n;
+
+    if((s_amiibo == NULL) || (s_amiibo->list == NULL) ||
+       (s_amiibo->list_sel < 0) || (s_amiibo->list_sel >= (int16_t)s_amiibo->list_count))
+    {
+        return;
+    }
+    entry = &s_amiibo->list[s_amiibo->list_sel];
+    if(entry->search)
+    {
+        poom_ui_keyboard_init(&s_amiibo->keyboard, s_amiibo->query, sizeof(s_amiibo->query),
+                              s_amiibo->tags_mode ? "SEARCH TAGS" : "SEARCH AMIIBO");
+        s_state = MENU_NFC_STATE_AMIIBO_SEARCH_KB;
+        return;
+    }
+    if(entry->favs_row)
+    {
+        menu_nfc_fav_load_view_();
+        return;
+    }
+    if(entry->missing)
+    {
+        menu_nfc_set_info_return_("File missing", "Hold A to unstar", MENU_NFC_STATE_AMIIBO_LIST);
+        return;
+    }
+    n = menu_nfc_amiibo_entry_path_(entry, rel_path, sizeof(rel_path));
+    if(entry->folder)
+    {
+        if((n <= 0) || ((size_t)n >= sizeof(s_amiibo->dir)))
+        {
+            menu_nfc_set_info_return_("Folder path", "too long", MENU_NFC_STATE_AMIIBO_LIST);
+            return;
+        }
+        (void)memcpy(s_amiibo->dir, rel_path, (size_t)n + 1U);
+        menu_nfc_amiibo_load_files_(NULL);
+        return;
+    }
+    if((n <= 0) ||
+       ((strlen(SD_CARD_PATH) + (size_t)n) >= MENU_NFC_AMIIBO_EMU_PATH_MAX))
+    {
+        menu_nfc_set_info_return_("Path too long", "Shorten names", MENU_NFC_STATE_AMIIBO_LIST);
+        return;
+    }
+    (void)snprintf(s_amiibo->name, sizeof(s_amiibo->name), "%s", entry->name);
+    s_amiibo->scroll_started_ms = menu_nfc_now_ms_();
+    if((s_amiibo->tags_mode || s_amiibo->favs_view) && !menu_nfc_sd_file_has_page_dump_(rel_path))
+    {
+        /* A tag saved as a card ID (UID, ATQA, SAK), as NFC > EMULATE > SD did. */
+        poom_nfc_card_id_t id;
+        const esp_err_t err = poom_nfc_dump_load_card_id_from_sd(rel_path, &id);
+        if(err != ESP_OK)
+        {
+            char line1[22];
+            (void)snprintf(line1, sizeof(line1), "err=%d", (int)err);
+            menu_nfc_set_info_return_("Load failed", line1, MENU_NFC_STATE_AMIIBO_LIST);
+            return;
+        }
+        menu_nfc_emu_start_id_(&id, true, MENU_NFC_STATE_AMIIBO_LIST);
+        return;
+    }
+    menu_nfc_emu_start_mful_image_(rel_path, MENU_NFC_STATE_AMIIBO_LIST);
 }
 
 typedef struct
@@ -4278,6 +5062,124 @@ static void menu_nfc_sd_load_items_(menu_nfc_sd_item_kind_t kind_filter)
 }
 
 /**
+ * @brief Draws USE AMIIBO: folders as [name] first, then Amiibo.
+ */
+static void menu_nfc_draw_amiibo_list_(void)
+{
+    char title[MENU_NFC_AMIIBO_TITLE_CHARS + 1U];
+    const bool sub = menu_nfc_amiibo_in_subfolder_();
+    const int count = (s_amiibo->list != NULL) ? (int)s_amiibo->list_count : 0;
+    const char *back = (sub && !s_amiibo->results && !s_amiibo->favs_view) ? "UP" : "BACK";
+
+    if(s_amiibo->results)
+    {
+        (void)snprintf(title, sizeof(title), "FIND:%.*s",
+                       (int)(MENU_NFC_AMIIBO_TITLE_CHARS - 5U), s_amiibo->query);
+    }
+    else if(sub)
+    {
+        const char* slash = strrchr(s_amiibo->dir, '/');
+        (void)snprintf(title, sizeof(title), "%.*s", (int)MENU_NFC_AMIIBO_TITLE_CHARS,
+                       (slash != NULL) ? slash + 1 : s_amiibo->dir);
+    }
+    else if(s_amiibo->favs_view)
+    {
+        (void)snprintf(title, sizeof(title), "FAVOURITES");
+    }
+    else
+    {
+        (void)snprintf(title, sizeof(title), "%s", s_amiibo->tags_mode ? "NFC TAGS" : "USE AMIIBO");
+    }
+
+    menu_nfc_ui_begin_(title);
+
+    if(count <= 0)
+    {
+        const char *line0 = s_amiibo->favs_view ? "NO FAVOURITES" :
+                            (sub ? "EMPTY FOLDER" :
+                             (s_amiibo->tags_mode ? "NO SAVED TAGS" : "NO SAVED AMIIBO"));
+        int16_t x = (int16_t)((ARDUBOY_WIDTH - poom_ui_text_width(line0)) / 2);
+        poom_ui_text_draw((x > 0) ? x : 0, s_amiibo->favs_view ? 22 : 27, line0, WHITE);
+        if(s_amiibo->favs_view)
+        {
+            const char *line1 = "HOLD A TO STAR";
+            x = (int16_t)((ARDUBOY_WIDTH - poom_ui_text_width(line1)) / 2);
+            poom_ui_text_draw((x > 0) ? x : 0, 32, line1, WHITE);
+        }
+        menu_nfc_ui_finish_(NULL, NULL, (sub && !s_amiibo->favs_view) ? "UP" : "BACK", 0, 1);
+        return;
+    }
+
+    int sel = s_amiibo->list_sel;
+    int scroll = s_amiibo->list_scroll;
+    if(sel < 0) sel = 0;
+    if(sel > (count - 1)) sel = count - 1;
+    if(sel < scroll) scroll = sel;
+    if(sel >= (scroll + MENU_NFC_AMIIBO_VISIBLE_ROWS)) scroll = sel - MENU_NFC_AMIIBO_VISIBLE_ROWS + 1;
+    int max_scroll = count - MENU_NFC_AMIIBO_VISIBLE_ROWS;
+    if(max_scroll < 0) max_scroll = 0;
+    if(scroll < 0) scroll = 0;
+    if(scroll > max_scroll) scroll = max_scroll;
+    s_amiibo->list_sel = (int16_t)sel;
+    s_amiibo->list_scroll = (int16_t)scroll;
+
+    /* Same rows, font and highlight as poom_ui_list_draw(). */
+    poom_arduboy_set_text_size(1);
+    for(int row = 0; row < MENU_NFC_AMIIBO_VISIBLE_ROWS; row++)
+    {
+        const int idx = scroll + row;
+        if(idx >= count)
+        {
+            break;
+        }
+        const menu_nfc_amiibo_entry_t* entry = &s_amiibo->list[idx];
+        const int16_t y = (int16_t)(MENU_NFC_AMIIBO_LIST_Y0 + row * MENU_NFC_AMIIBO_ROW_STEP);
+        char label[sizeof(entry->name) + 2U];
+        char line[22];
+
+        if(entry->folder)
+        {
+            (void)snprintf(label, sizeof(label), "[%s]", entry->name);
+        }
+        else if(entry->search && s_amiibo->results)
+        {
+            (void)snprintf(label, sizeof(label), "Search again...");
+        }
+        else if(entry->favs_row)
+        {
+            (void)snprintf(label, sizeof(label), "*%s", entry->name);
+        }
+        else
+        {
+            /* Starred entries start with '*'; missing favourites with '!'. */
+            (void)snprintf(label, sizeof(label), "%s%s",
+                           entry->missing ? "!" : (entry->fav ? "*" : ""), entry->name);
+        }
+        menu_nfc_format_scrolling_name_(line, sizeof(line), label,
+                                        MENU_NFC_AMIIBO_ROW_CHARS, idx == sel);
+        poom_arduboy_set_cursor(6, y);
+        (void)poom_arduboy_print(line);
+        if(idx == sel)
+        {
+            poom_arduboy_fill_rect(3, (int16_t)(y - 1), 117, MENU_NFC_AMIIBO_ROW_STEP, INVERT);
+        }
+    }
+
+    if(s_amiibo->results && (count == 1))
+    {
+        poom_arduboy_set_cursor(6, (int16_t)(MENU_NFC_AMIIBO_LIST_Y0 + MENU_NFC_AMIIBO_ROW_STEP));
+        (void)poom_arduboy_print("No matches");
+    }
+
+    poom_ui_scrollbar_draw((size_t)scroll, (size_t)MENU_NFC_AMIIBO_VISIBLE_ROWS, (size_t)count);
+
+    menu_nfc_ui_finish_("CHOOSE",
+                        s_amiibo->list[sel].search ? "FIND" :
+                        ((s_amiibo->list[sel].folder || s_amiibo->list[sel].favs_row) ? "OPEN" : "SELECT"),
+                        back, 0, 1);
+}
+
+/**
  * @brief Draws the current menu state.
  *
  * @return void
@@ -4286,16 +5188,14 @@ static void menu_nfc_draw_emulate_sd_list_(void)
 {
     const int count = s_sd_dump_count;
     const bool restore = s_state == MENU_NFC_STATE_RESTORE_SD_LIST;
-    const bool amiibo = s_state == MENU_NFC_STATE_AMIIBO_LIST;
     const char *labels[MENU_NFC_SD_MAX_FILES];
     char lines[MENU_NFC_SD_MAX_FILES][22];
 
     if(count <= 0)
     {
-        menu_nfc_ui_begin_(restore ? "RESTORE" : (amiibo ? "USE AMIIBO" : "NFC"));
-        poom_ui_text_draw(restore ? 25 : (amiibo ? 25 : 37), 27,
-                          restore ? "NO CLASSIC DUMPS" :
-                          (amiibo ? "NO SAVED AMIIBO" : "NO SD DUMPS"), WHITE);
+        menu_nfc_ui_begin_(restore ? "RESTORE" : "NFC");
+        poom_ui_text_draw(restore ? 25 : 37, 27,
+                          restore ? "NO CLASSIC DUMPS" : "NO SD DUMPS", WHITE);
         menu_nfc_ui_finish_(NULL, NULL, "BACK", 0, 1);
         return;
     }
@@ -4313,23 +5213,12 @@ static void menu_nfc_draw_emulate_sd_list_(void)
 
     for(int idx = 0; idx < count; idx++)
     {
-        if(amiibo)
-        {
-            menu_nfc_format_scrolling_name_(lines[idx],
-                                            sizeof(lines[idx]),
-                                            s_sd_dump_files[idx].name,
-                                            19U,
-                                            idx == s_sd_dump_selected);
-        }
-        else
-        {
-            (void)snprintf(lines[idx], sizeof(lines[idx]), "%s%.17s",
-                           restore ? "MFC:" : "NFC:", s_sd_dump_files[idx].name);
-        }
+        (void)snprintf(lines[idx], sizeof(lines[idx]), "%s%.17s",
+                       restore ? "MFC:" : "NFC:", s_sd_dump_files[idx].name);
         labels[idx] = lines[idx];
     }
 
-    menu_nfc_ui_begin_(restore ? "RESTORE" : (amiibo ? "USE AMIIBO" : "NFC SD"));
+    menu_nfc_ui_begin_(restore ? "RESTORE" : "NFC SD");
     const poom_ui_list_t list = {
         .items = labels,
         .count = (size_t)count,
@@ -6124,6 +7013,7 @@ static void menu_nfc_exit_(void)
     s_menu_nfc_t2t_read_active = false;
     s_menu_nfc_mifare_menu_sel = 0U;
     s_menu_nfc_restore_requested = false;
+    s_menu_nfc_amiibo_search_requested = false;
 
     poom_nfc_emulator_stop();
     poom_nfc_controller_stop();
@@ -6173,6 +7063,14 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
 
     menu_nfc_button_msg_t ev;
     (void)memcpy(&ev, msg->data, sizeof(ev));
+    if((s_state == MENU_NFC_STATE_AMIIBO_LIST) && (s_amiibo != NULL) &&
+       (ev.event == BUTTON_LONG_PRESS_START) && (ev.button == BTN_A))
+    {
+        /* Hold A stars or unstars a tag or Amiibo. */
+        menu_nfc_fav_toggle_selected_();
+        menu_nfc_request_redraw_();
+        return;
+    }
 
     if(s_state == MENU_NFC_STATE_AMIIBO_KEYBOARD)
     {
@@ -6219,6 +7117,41 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         else if(s_state == MENU_NFC_STATE_AMIIBO_ACTIONS)
         {
             s_state = MENU_NFC_STATE_AMIIBO_RESULT;
+        }
+        else if(s_state == MENU_NFC_STATE_AMIIBO_SEARCH_KB)
+        {
+            s_state = MENU_NFC_STATE_AMIIBO_LIST;
+        }
+        else if(s_state == MENU_NFC_STATE_AMIIBO_SEARCHING)
+        {
+        }
+        else if((s_state == MENU_NFC_STATE_AMIIBO_LIST) && s_amiibo->results)
+        {
+            /* Leave the results and land back on the Search row. */
+            menu_nfc_amiibo_load_files_(NULL);
+            s_amiibo->list_sel = 0;
+        }
+        else if((s_state == MENU_NFC_STATE_AMIIBO_LIST) && s_amiibo->favs_view)
+        {
+            /* Leave the favourites and land back on the Favourites row. */
+            menu_nfc_amiibo_load_files_(NULL);
+            for(uint16_t i = 0U; i < s_amiibo->list_count; i++)
+            {
+                if(s_amiibo->list[i].favs_row)
+                {
+                    s_amiibo->list_sel = (int16_t)i;
+                    break;
+                }
+            }
+        }
+        else if((s_state == MENU_NFC_STATE_AMIIBO_LIST) && menu_nfc_amiibo_in_subfolder_())
+        {
+            menu_nfc_amiibo_go_up_();
+        }
+        else if((s_state == MENU_NFC_STATE_AMIIBO_LIST) && s_amiibo->tags_mode)
+        {
+            menu_nfc_amiibo_ctx_release_();
+            s_state = MENU_NFC_STATE_EMULATE_SOURCE;
         }
         else if(s_state == MENU_NFC_STATE_AMIIBO_LIST ||
                 s_state == MENU_NFC_STATE_AMIIBO_RESULT ||
@@ -6460,7 +7393,11 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
             }
             else if(s_amiibo->menu_sel == MENU_NFC_AMIIBO_USE)
             {
-                menu_nfc_amiibo_load_files_();
+                s_amiibo->tags_mode = false;
+                (void)snprintf(s_amiibo->dir, sizeof(s_amiibo->dir), "%s",
+                               MENU_NFC_AMIIBO_DIR);
+                menu_nfc_fav_load_();
+                menu_nfc_amiibo_load_files_(NULL);
                 s_state = MENU_NFC_STATE_AMIIBO_LIST;
             }
             else
@@ -6541,28 +7478,55 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         return;
     }
 
+    if(s_state == MENU_NFC_STATE_AMIIBO_SEARCHING)
+    {
+        return;
+    }
+
+    if(s_state == MENU_NFC_STATE_AMIIBO_SEARCH_KB)
+    {
+        if(poom_ui_keyboard_handle_button(&s_amiibo->keyboard, ev.button) ==
+           POOM_UI_KEYBOARD_ACTION_ACCEPT)
+        {
+            if(s_amiibo->query[0] == '\0')
+            {
+                s_state = MENU_NFC_STATE_AMIIBO_LIST;
+            }
+            else
+            {
+                /* The UI task runs the search, so the SD walk stays off this callback. */
+                s_state = MENU_NFC_STATE_AMIIBO_SEARCHING;
+                s_menu_nfc_amiibo_search_requested = true;
+            }
+            menu_nfc_request_redraw_();
+        }
+        else
+        {
+            poom_ui_keyboard_draw(&s_amiibo->keyboard);
+        }
+        return;
+    }
+
     if(s_state == MENU_NFC_STATE_AMIIBO_LIST)
     {
-        if(ev.button == BTN_UP)
+        if((ev.button == BTN_UP) && (s_amiibo->list_sel > 0))
         {
-            s_sd_dump_selected--;
+            s_amiibo->list_sel--;
             s_amiibo->scroll_started_ms = menu_nfc_now_ms_();
         }
-        else if(ev.button == BTN_DOWN)
+        else if((ev.button == BTN_DOWN) &&
+                ((s_amiibo->list_sel + 1) < (int16_t)s_amiibo->list_count))
         {
-            s_sd_dump_selected++;
+            s_amiibo->list_sel++;
             s_amiibo->scroll_started_ms = menu_nfc_now_ms_();
         }
-        else if(ev.button == BTN_A && s_sd_dump_selected >= 0 &&
-                s_sd_dump_selected < s_sd_dump_count)
+        else if((ev.button == BTN_LEFT) || (ev.button == BTN_RIGHT))
         {
-            (void)snprintf(s_amiibo->name,
-                           sizeof(s_amiibo->name),
-                           "%s",
-                           s_sd_dump_files[s_sd_dump_selected].name);
-            s_amiibo->scroll_started_ms = menu_nfc_now_ms_();
-            menu_nfc_emu_start_mful_image_(
-                s_sd_dump_files[s_sd_dump_selected].rel_path, MENU_NFC_STATE_AMIIBO_LIST);
+            menu_nfc_amiibo_page_(ev.button == BTN_RIGHT);
+        }
+        else if(ev.button == BTN_A)
+        {
+            menu_nfc_amiibo_open_selected_();
         }
         menu_nfc_request_redraw_();
         return;
@@ -6745,8 +7709,21 @@ static void menu_nfc_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
             }
             else if (s_emu_source_sel == MENU_NFC_EMU_SRC_SD)
             {
-                menu_nfc_sd_load_items_(MENU_NFC_SD_ITEM_NFC_DUMP);
-                s_state = MENU_NFC_STATE_EMULATE_SD_LIST;
+                if(menu_nfc_amiibo_ctx_acquire_())
+                {
+                    /* Saved tags use the USE AMIIBO list: folders, page jumps,
+                     * search and favourites. */
+                    s_amiibo->tags_mode = true;
+                    (void)snprintf(s_amiibo->dir, sizeof(s_amiibo->dir), "%s", MENU_NFC_TAGS_DIR);
+                    menu_nfc_fav_load_();
+                    menu_nfc_amiibo_load_files_(NULL);
+                    s_state = MENU_NFC_STATE_AMIIBO_LIST;
+                }
+                else
+                {
+                    menu_nfc_sd_load_items_(MENU_NFC_SD_ITEM_NFC_DUMP);
+                    s_state = MENU_NFC_STATE_EMULATE_SD_LIST;
+                }
                 menu_nfc_request_redraw_();
             }
             else
@@ -7020,6 +7997,18 @@ static void menu_nfc_ui_task_(void *arg)
             menu_nfc_run_restore_();
         }
 
+        if(s_menu_nfc_amiibo_search_requested)
+        {
+            s_menu_nfc_amiibo_search_requested = false;
+            if((s_amiibo != NULL) && (s_state == MENU_NFC_STATE_AMIIBO_SEARCHING))
+            {
+                menu_nfc_draw_busy_progress_(s_amiibo->tags_mode ? "SEARCH TAGS" : "SEARCH AMIIBO", "Searching...", 0U, 1U);
+                menu_nfc_amiibo_search_();
+                s_state = MENU_NFC_STATE_AMIIBO_LIST;
+                menu_nfc_request_redraw_();
+            }
+        }
+
         if (s_menu_nfc_input_dirty)
         {
             switch (s_state)
@@ -7037,7 +8026,9 @@ static void menu_nfc_ui_task_(void *arg)
                 case MENU_NFC_STATE_AMIIBO_RESULT:        menu_nfc_draw_amiibo_result_(); break;
                 case MENU_NFC_STATE_AMIIBO_ACTIONS:       menu_nfc_draw_amiibo_actions_(); break;
                 case MENU_NFC_STATE_AMIIBO_KEYBOARD:      poom_ui_keyboard_draw(&s_amiibo->keyboard); break;
-                case MENU_NFC_STATE_AMIIBO_LIST:          menu_nfc_draw_emulate_sd_list_(); break;
+                case MENU_NFC_STATE_AMIIBO_LIST:          menu_nfc_draw_amiibo_list_(); break;
+                case MENU_NFC_STATE_AMIIBO_SEARCH_KB:     poom_ui_keyboard_draw(&s_amiibo->keyboard); break;
+                case MENU_NFC_STATE_AMIIBO_SEARCHING:     menu_nfc_draw_busy_progress_(s_amiibo->tags_mode ? "SEARCH TAGS" : "SEARCH AMIIBO", "Searching...", 0U, 1U); break;
                 case MENU_NFC_STATE_AMIIBO_SYNCING:       menu_nfc_draw_busy_progress_("AMIIBO", "Starting sync", 0U, 3U); break;
                 case MENU_NFC_STATE_EMULATE_LIST:         menu_nfc_draw_emulate_list_(); break;
                 case MENU_NFC_STATE_EMULATE_SOURCE:       menu_nfc_draw_emulate_source_(); break;
@@ -7059,9 +8050,10 @@ static void menu_nfc_ui_task_(void *arg)
         }
 
         if((s_amiibo != NULL) &&
-           (((s_state == MENU_NFC_STATE_AMIIBO_LIST) &&
-             (s_sd_dump_selected >= 0) && (s_sd_dump_selected < s_sd_dump_count) &&
-             (strlen(s_sd_dump_files[s_sd_dump_selected].name) > 19U)) ||
+           (((s_state == MENU_NFC_STATE_AMIIBO_LIST) && (s_amiibo->list != NULL) &&
+             (s_amiibo->list_sel >= 0) && (s_amiibo->list_sel < (int16_t)s_amiibo->list_count) &&
+             ((strlen(s_amiibo->list[s_amiibo->list_sel].name) +
+               (s_amiibo->list[s_amiibo->list_sel].folder ? 2U : 0U)) > MENU_NFC_AMIIBO_ROW_CHARS)) ||
             ((s_state == MENU_NFC_STATE_EMULATE_RUNNING) &&
              (s_emu_running_return_state == MENU_NFC_STATE_AMIIBO_LIST) &&
              (strlen(s_amiibo->name) > 20U))))
