@@ -22,6 +22,7 @@
 
 #include "Arduboy2.h"
 #include "button_driver.h"
+#include "esp_heap_caps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #include "freertos/task.h"
@@ -812,7 +813,14 @@ static bool read_show(const ac_read_text_t* text, bool saved)
 
 static void read_my_remote(void)
 {
-    static ac_read_text_t text;
+    /* Only held while this screen is open; PSRAM is enough for display text. */
+    ac_read_text_t* text = heap_caps_calloc(1, sizeof(*text), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if(!text) text = heap_caps_calloc(1, sizeof(*text), MALLOC_CAP_8BIT);
+    if(!text)
+    {
+        prompt("READ MY REMOTE", "Not enough memory", "", "A:OK        B:BACK");
+        return;
+    }
     ir_rcv_config_t config = ir_rcv_default_config();
     config.gpio = PIN_NUM_IR_RX;
     config.clk_hz = 500000U;
@@ -856,11 +864,12 @@ static void read_my_remote(void)
         }
         ir_rcv_deinit(&receiver);
         if(!raw) break;
-        read_decode(raw, &text);
-        const bool saved = read_save(&text, raw);
+        read_decode(raw, text);
+        const bool saved = read_save(text, raw);
         free(raw);
-        if(!read_show(&text, saved)) break;
+        if(!read_show(text, saved)) break;
     }
+    heap_caps_free(text);
     xQueueReset(s_keys);
 }
 
