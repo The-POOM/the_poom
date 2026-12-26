@@ -18,7 +18,9 @@
 #include "freertos/task.h"
 #include "input_events.h"
 #include "ir_file.h"
+#include "menu_ir_aircon.h"
 #include "menu_ir_list_view.h"
+#include "menu_remote_order.h"
 #include "poom_sbus.h"
 #include "poom_ui_keyboard.h"
 #include "sd_card.h"
@@ -288,6 +290,440 @@ static FILE* pick_file(const char* directory, const char* title, char* filename)
     return file;
 }
 
+/* ---- saved remote browser: folders, favourites and display order ------ */
+
+#define BROWSE_LABEL_SIZE 40U
+
+typedef enum
+{
+    VIEW_ROOT,
+    VIEW_FOLDER,
+    VIEW_FAVOURITES,
+} browse_view_t;
+
+typedef enum
+{
+    ENTRY_FAVOURITES,
+    ENTRY_FOLDER,
+    ENTRY_REMOTE,
+    ENTRY_EMPTY,
+} browse_entry_kind_t;
+
+typedef struct
+{
+    uint8_t kind;
+    uint16_t index;     /**< Folder or remote index. */
+    uint16_t position;  /**< Place in the display order or the favourites order. */
+} browse_entry_t;
+
+typedef struct
+{
+    remote_order_t order;
+    browse_entry_t* entries;
+    unsigned count;
+    browse_view_t view;
+    int folder;
+    char label[BROWSE_LABEL_SIZE];
+} browser_t;
+
+static void build_view(browser_t* browser)
+{
+    const remote_order_t* order = &browser->order;
+    browser->count = 0;
+    if(browser->view == VIEW_FAVOURITES)
+    {
+        for(unsigned i = 0; i < order->favourite_count; ++i)
+            browser->entries[browser->count++] =
+                (browse_entry_t){.kind = ENTRY_REMOTE, .index = order->favourites[i], .position = (uint16_t)i};
+    }
+    else
+    {
+        const bool root = browser->view == VIEW_ROOT;
+        if(root && order->favourite_count)
+            browser->entries[browser->count++] = (browse_entry_t){.kind = ENTRY_FAVOURITES};
+        for(unsigned i = 0; i < order->item_count; ++i)
+        {
+            const remote_order_item_t item = order->items[i];
+            if(item.folder)
+            {
+                if(root)
+                    browser->entries[browser->count++] =
+                        (browse_entry_t){.kind = ENTRY_FOLDER, .index = item.index, .position = (uint16_t)i};
+                continue;
+            }
+            const int folder = order->remotes[item.index].folder;
+            if(root ? folder < 0 : folder == browser->folder)
+                browser->entries[browser->count++] =
+                    (browse_entry_t){.kind = ENTRY_REMOTE, .index = item.index, .position = (uint16_t)i};
+        }
+    }
+    if(!browser->count) browser->entries[browser->count++] = (browse_entry_t){.kind = ENTRY_EMPTY};
+}
+
+static const char* browse_label(const void* context, unsigned index)
+{
+    browser_t* browser = (browser_t*)context;
+    const browse_entry_t* entry = &browser->entries[index];
+    switch(entry->kind)
+    {
+        case ENTRY_FAVOURITES: return "* Favourites";
+        case ENTRY_FOLDER:
+            snprintf(browser->label, sizeof(browser->label), "[%s]", browser->order.folders[entry->index]);
+            return browser->label;
+        case ENTRY_REMOTE:
+        {
+            const remote_order_remote_t* remote = &browser->order.remotes[entry->index];
+            const size_t length = strlen(remote->file) - 3U;
+            const bool star = remote->favourite && browser->view != VIEW_FAVOURITES;
+            snprintf(browser->label, sizeof(browser->label), "%s%.*s", star ? "*" : "",
+                     (int)(length < BROWSE_LABEL_SIZE ? length : BROWSE_LABEL_SIZE), remote->file);
+            return browser->label;
+        }
+        default: return "(empty)";
+    }
+}
+
+static bool movable(const browse_entry_t* entry)
+{
+    return entry->kind == ENTRY_FOLDER || entry->kind == ENTRY_REMOTE;
+}
+
+static bool save_order(const remote_order_t* order)
+{
+    if(sd_card_create_dir("/ir/suite") == ESP_OK && remote_order_save(order, LAYOUT_DIR)) return true;
+    notice("SAVE FAILED", "Check the SD card");
+    return false;
+}
+
+static bool folder_name_entry(char* name, const char* label)
+{
+    poom_ui_keyboard_t keyboard;
+    poom_ui_keyboard_init(&keyboard, name, REMOTE_ORDER_NAME_SIZE, label);
+    xQueueReset(s_keys);
+    while(true)
+    {
+        poom_ui_keyboard_draw(&keyboard);
+        const uint8_t key = next_press();
+        if(key == BUTTON_B) return false;
+        if(poom_ui_keyboard_handle_button(&keyboard, key) == POOM_UI_KEYBOARD_ACTION_ACCEPT &&
+           remote_order_clean_name(name))
+            return true;
+    }
+}
+
+/** Ask for a new folder name. @return the new folder or -1. */
+static int new_folder(remote_order_t* order)
+{
+    char name[REMOTE_ORDER_NAME_SIZE] = "";
+    if(!folder_name_entry(name, "FOLDER NAME")) return -1;
+    const int folder = remote_order_add_folder(order, name);
+    if(folder == -2) notice("NAME IN USE", name);
+    else if(folder == -1) notice("FOLDER LIMIT", "16 folders at most");
+    else if(!save_order(order)) return -1;
+    return folder;
+}
+
+static void move_remote(remote_order_t* order, unsigned remote)
+{
+    const char* labels[REMOTE_ORDER_MAX_FOLDERS + 2U];
+    unsigned count = 0;
+    labels[count++] = "Top level";
+    for(unsigned i = 0; i < order->folder_count; ++i) labels[count++] = order->folders[i];
+    labels[count++] = "New folder";
+    const int current = order->remotes[remote].folder;
+    const int choice = pick("MOVE TO", count, (unsigned)(current + 1), array_label, labels);
+    if(choice < 0) return;
+    int folder = choice - 1;
+    if(choice == (int)count - 1)
+    {
+        folder = new_folder(order);
+        if(folder < 0) return;
+    }
+    if(folder == current) return;
+    remote_order_move_to(order, remote, folder);
+    save_order(order);
+}
+
+/** Options for the selected entry: favourites, Move to, and folder actions. */
+static void organise_options(browser_t* browser, unsigned selected)
+{
+    remote_order_t* order = &browser->order;
+    const browse_entry_t entry = browser->entries[selected];
+    const char* labels[4];
+    unsigned count = 0;
+    if(entry.kind == ENTRY_REMOTE)
+    {
+        labels[count++] = order->remotes[entry.index].favourite ? "Remove favourite" : "Add to favourites";
+        labels[count++] = "Move to...";
+    }
+    else if(entry.kind == ENTRY_FOLDER)
+    {
+        labels[count++] = "Rename folder";
+        labels[count++] = "Delete folder";
+    }
+    labels[count++] = "New folder";
+    const int choice = pick("OPTIONS", count, 0, array_label, labels);
+    if(choice < 0) return;
+    const char* action = labels[choice];
+    if(strcmp(action, "New folder") == 0) (void)new_folder(order);
+    else if(strcmp(action, "Move to...") == 0) move_remote(order, entry.index);
+    else if(entry.kind == ENTRY_REMOTE)
+    {
+        remote_order_set_favourite(order, entry.index, !order->remotes[entry.index].favourite);
+        save_order(order);
+    }
+    else if(strcmp(action, "Rename folder") == 0)
+    {
+        char name[REMOTE_ORDER_NAME_SIZE];
+        snprintf(name, sizeof(name), "%s", order->folders[entry.index]);
+        if(!folder_name_entry(name, "FOLDER NAME")) return;
+        if(remote_order_rename_folder(order, entry.index, name)) save_order(order);
+        else notice("NAME IN USE", name);
+    }
+    else
+    {
+        const char* const choices[] = {"Keep folder", "Delete, keep remotes"};
+        if(pick(order->folders[entry.index], 2, 0, array_label, choices) == 1)
+        {
+            remote_order_delete_folder(order, entry.index);
+            save_order(order);
+        }
+    }
+}
+
+/** Move the selected entry one place up or down within the current view. */
+static unsigned shift_entry(browser_t* browser, unsigned selected, bool up)
+{
+    if(up ? selected == 0U : selected + 1U >= browser->count) return selected;
+    const unsigned other = up ? selected - 1U : selected + 1U;
+    if(!movable(&browser->entries[other])) return selected;
+    if(browser->view == VIEW_FAVOURITES)
+        remote_order_swap_favourites(&browser->order, browser->entries[selected].position,
+                                     browser->entries[other].position);
+    else
+        remote_order_swap_items(&browser->order, browser->entries[selected].position,
+                                browser->entries[other].position);
+    build_view(browser);
+    return other;
+}
+
+/**
+ * Browse saved remotes by folder and return the chosen file name.
+ * A opens a remote or folder and B goes back. With @p organise, RIGHT picks
+ * the selected entry up to move it, the same way as the main menu: Up/Down
+ * move it, A saves, B cancels, and RIGHT on a picked-up remote puts it in a
+ * folder. LEFT opens the options. The order file is saved after every change.
+ * Without @p organise, RIGHT opens like A and LEFT goes back like B.
+ */
+static bool browse_remotes(const char* title, bool organise, char* filename)
+{
+    recover_layout_edits();
+    browser_t* browser = calloc(1, sizeof(*browser));
+    remote_order_item_t* saved_items = NULL;
+    uint16_t* saved_favourites = NULL;
+    bool loaded = false;
+    if(browser) loaded = remote_order_load(&browser->order, LAYOUT_DIR);
+    if(loaded)
+    {
+        browser->entries = calloc(REMOTE_ORDER_MAX_REMOTES + REMOTE_ORDER_MAX_FOLDERS + 1U, sizeof(*browser->entries));
+        saved_items = calloc(REMOTE_ORDER_MAX_REMOTES + REMOTE_ORDER_MAX_FOLDERS, sizeof(*saved_items));
+        saved_favourites = calloc(REMOTE_ORDER_MAX_REMOTES, sizeof(*saved_favourites));
+    }
+    bool chosen = false;
+    if(!loaded || !browser->entries || !saved_items || !saved_favourites)
+        notice(title, "Out of memory");
+    else if(!browser->order.remote_count)
+        notice(title, "No remotes saved");
+    else
+    {
+        build_view(browser);
+        unsigned selected = 0;
+        unsigned root_selected = 0;
+        unsigned first = 0;
+        bool moving = false;
+        uint32_t armed = 0U;
+        TickType_t selection_tick = xTaskGetTickCount();
+        bool finished = false;
+        atomic_store(&s_list_controls, true);
+        xQueueReset(s_keys);
+        while(!finished)
+        {
+            if(selected >= browser->count) selected = browser->count - 1U;
+            if(selected < first) first = selected;
+            else if(selected - first >= SUITE_VISIBLE_LIST_ROWS) first = selected - SUITE_VISIBLE_LIST_ROWS + 1U;
+            const bool moving_remote = moving && browser->entries[selected].kind == ENTRY_REMOTE;
+            const char* heading = moving_remote ? "R:PUT IN FOLDER" :
+                                  browser->view == VIEW_FOLDER ? browser->order.folders[browser->folder] :
+                                  browser->view == VIEW_FAVOURITES ? "FAVOURITES" : title;
+            const char* footer_left = moving ? "A:SAVE" : organise ? "A:OPEN L:MORE" : "A:SELECT";
+            const char* footer_right = moving ? "B:CANCEL" : organise ? "R:MOVE" : "B:BACK";
+            const uint32_t elapsed = (uint32_t)(xTaskGetTickCount() - selection_tick) * portTICK_PERIOD_MS;
+            menu_ir_list_draw_ex(heading, browser->count, selected, first, SUITE_VISIBLE_LIST_ROWS,
+                                 elapsed, browse_label, browser, footer_left, footer_right, moving);
+
+            suite_key_t key;
+            if(xQueueReceive(s_keys, &key, pdMS_TO_TICKS(MENU_IR_LIST_SCROLL_STEP_MS)) != pdPASS) continue;
+            if(key.button > BUTTON_DOWN) continue;
+            if(key.event == PRESS_DOWN)
+            {
+                armed |= 1U << key.button;
+                continue;
+            }
+            if(key.event != BUTTON_SINGLE_CLICK || !(armed & (1U << key.button))) continue;
+            armed &= ~(1U << key.button);
+
+            if(moving)
+            {
+                switch(key.button)
+                {
+                    case BUTTON_UP:
+                    case BUTTON_DOWN:
+                        selected = shift_entry(browser, selected, key.button == BUTTON_UP);
+                        break;
+                    case BUTTON_A:
+                        moving = false;
+                        save_order(&browser->order);
+                        break;
+                    case BUTTON_B:
+                        memcpy(browser->order.items, saved_items, browser->order.item_count * sizeof(*saved_items));
+                        memcpy(browser->order.favourites, saved_favourites,
+                               browser->order.favourite_count * sizeof(*saved_favourites));
+                        moving = false;
+                        build_view(browser);
+                        break;
+                    case BUTTON_RIGHT:
+                        if(moving_remote)
+                        {
+                            /* Keep the new place, then offer the folders. */
+                            const unsigned remote = browser->entries[selected].index;
+                            moving = false;
+                            save_order(&browser->order);
+                            move_remote(&browser->order, remote);
+                            build_view(browser);
+                            atomic_store(&s_list_controls, true);
+                            xQueueReset(s_keys);
+                            armed = 0U;
+                        }
+                        break;
+                    default: break;
+                }
+                continue;
+            }
+
+            const browse_entry_t entry = browser->entries[selected];
+            if(organise && key.button == BUTTON_RIGHT)
+            {
+                if(movable(&entry))
+                {
+                    moving = true;
+                    memcpy(saved_items, browser->order.items, browser->order.item_count * sizeof(*saved_items));
+                    memcpy(saved_favourites, browser->order.favourites,
+                           browser->order.favourite_count * sizeof(*saved_favourites));
+                }
+                continue;
+            }
+            if(organise && key.button == BUTTON_LEFT)
+            {
+                if(entry.kind != ENTRY_EMPTY && entry.kind != ENTRY_FAVOURITES)
+                {
+                    organise_options(browser, selected);
+                    build_view(browser);
+                    atomic_store(&s_list_controls, true);
+                    xQueueReset(s_keys);
+                    armed = 0U;
+                }
+                continue;
+            }
+            switch(key.button)
+            {
+                case BUTTON_UP:
+                    if(selected > 0U) { --selected; selection_tick = xTaskGetTickCount(); }
+                    break;
+                case BUTTON_DOWN:
+                    if(selected + 1U < browser->count) { ++selected; selection_tick = xTaskGetTickCount(); }
+                    break;
+                case BUTTON_LEFT:
+                case BUTTON_B:
+                    if(browser->view == VIEW_ROOT)
+                    {
+                        finished = key.button == BUTTON_B;
+                        break;
+                    }
+                    browser->view = VIEW_ROOT;
+                    build_view(browser);
+                    selected = root_selected;
+                    selection_tick = xTaskGetTickCount();
+                    break;
+                case BUTTON_A:
+                case BUTTON_RIGHT:
+                    if(entry.kind == ENTRY_REMOTE)
+                    {
+                        snprintf(filename, MAX_FILENAME + 1U, "%s", browser->order.remotes[entry.index].file);
+                        chosen = true;
+                        finished = true;
+                        break;
+                    }
+                    if(entry.kind == ENTRY_FOLDER || entry.kind == ENTRY_FAVOURITES)
+                    {
+                        root_selected = selected;
+                        browser->view = entry.kind == ENTRY_FOLDER ? VIEW_FOLDER : VIEW_FAVOURITES;
+                        browser->folder = entry.index;
+                        build_view(browser);
+                        selected = 0;
+                        first = 0;
+                        selection_tick = xTaskGetTickCount();
+                    }
+                    break;
+                default: break;
+            }
+        }
+        atomic_store(&s_list_controls, false);
+        xQueueReset(s_keys);
+    }
+    free(saved_favourites);
+    free(saved_items);
+    if(browser)
+    {
+        free(browser->entries);
+        if(loaded) remote_order_free(&browser->order);
+    }
+    free(browser);
+    return chosen;
+}
+
+/** Drop a deleted remote from the order file. */
+static void prune_order(void)
+{
+    remote_order_t order;
+    if(!remote_order_load(&order, LAYOUT_DIR)) return;
+    (void)remote_order_save(&order, LAYOUT_DIR);
+    remote_order_free(&order);
+}
+
+static FILE* open_layout(const char* filename, const char* title)
+{
+    char path[LAYOUT_PATH_SIZE];
+    snprintf(path, sizeof(path), LAYOUT_DIR "/%s", filename);
+    FILE* file = fopen(path, "rb");
+    if(!file) notice(title, "Could not open file");
+    return file;
+}
+
+/** Open a saved aircon remote, which reads the buttons itself. */
+static bool open_if_aircon(const char* filename)
+{
+    char path[LAYOUT_PATH_SIZE];
+    snprintf(path, sizeof(path), LAYOUT_DIR "/%s", filename);
+    if(!menu_ir_aircon_is_remote(path)) return false;
+    char title[22];
+    snprintf(title, sizeof(title), "%.*s", (int)strlen(filename) - 3, filename);
+    poom_sbus_unsubscribe_cb("input/button", button_callback, s_keys);
+    menu_ir_aircon_open(path, title);
+    xQueueReset(s_keys);
+    (void)poom_sbus_subscribe_cb("input/button", button_callback, s_keys);
+    return true;
+}
+
 static bool valid_source_name(const char* name)
 {
     const size_t length = strlen(name);
@@ -511,8 +947,16 @@ static unsigned load_commands(FILE* file, suite_scratch_t* scratch, bool full_ne
 static void configure_remote(suite_scratch_t* scratch, bool editing)
 {
     char filename[MAX_FILENAME + 1];
-    FILE* source = editing ? pick_file(LAYOUT_DIR, "EDIT REMOTE", filename) :
-                             pick_file(SOURCE_DIR, "IMPORT FLIPPER FILE", filename);
+    FILE* source = NULL;
+    if(!editing)
+        source = pick_file(SOURCE_DIR, "IMPORT FLIPPER FILE", filename);
+    else if(browse_remotes("EDIT REMOTE", false, filename))
+    {
+        char path[LAYOUT_PATH_SIZE];
+        snprintf(path, sizeof(path), LAYOUT_DIR "/%s", filename);
+        if(menu_ir_aircon_is_remote(path)) notice("AIRCON REMOTE", "Nothing to map");
+        else source = open_layout(filename, "EDIT REMOTE");
+    }
     if(!source) return;
 
     const unsigned capacity = MAX_COMMANDS + (editing ? SUITE_SLOTS : 0);
@@ -700,7 +1144,8 @@ static void draw_playback(const char* title, const ir_file_command_t* slots, uin
 static void play_remote(suite_scratch_t* scratch)
 {
     char filename[MAX_FILENAME + 1];
-    FILE* file = pick_file(LAYOUT_DIR, "OPEN REMOTE", filename);
+    if(!browse_remotes("OPEN REMOTE", true, filename) || open_if_aircon(filename)) return;
+    FILE* file = open_layout(filename, "OPEN REMOTE");
     if(!file) return;
 
     bool full_nec;
@@ -819,9 +1264,7 @@ static void play_remote(suite_scratch_t* scratch)
 static void delete_remote(void)
 {
     char filename[MAX_FILENAME + 1];
-    FILE* file = pick_file(LAYOUT_DIR, "DELETE REMOTE", filename);
-    if(!file) return;
-    fclose(file);
+    if(!browse_remotes("DELETE REMOTE", false, filename)) return;
 
     char title[22];
     const size_t title_length = strlen(filename) - 3;
@@ -831,7 +1274,11 @@ static void delete_remote(void)
 
     char path[LAYOUT_PATH_SIZE];
     snprintf(path, sizeof(path), LAYOUT_DIR "/%s", filename);
-    if(unlink(path) == 0) notice("REMOTE DELETED", title);
+    if(unlink(path) == 0)
+    {
+        prune_order();
+        notice("REMOTE DELETED", title);
+    }
     else notice("DELETE FAILED", "Check the SD card");
 }
 
