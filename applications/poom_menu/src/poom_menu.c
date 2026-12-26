@@ -12,6 +12,7 @@
 
 #include "button_driver.h"
 #include "input_events.h"
+#include "poom_boot_policy.h"
 #include "poom_menu_assets.h"
 #include "poom_sbus.h"
 
@@ -20,6 +21,7 @@
 #include "poom_ble_keyboard.h"
 #include "poom_button_sound.h"
 #include "poom_led_rainbow.h"
+#include "poom_ui_menu.h"
 
 #include "menu_air_ble.h"
 #include "menu_ble_control.h"
@@ -49,6 +51,7 @@
 #include "menu_i2c_scan.h"
 #include "menu_ir_universal.h"
 #include "menu_imu_monitor.h"
+#include "menu_polterpoom.h"
 #include "menu_ws2812_color.h"
 #include "menu_lua.h"
 #include "menu_karma.h"
@@ -169,6 +172,8 @@ static volatile poom_menu_screen_t s_screen = POOM_MENU_SCREEN_MAIN;
 
 static volatile uint8_t s_arrow_tick = 0;
 static volatile uint8_t s_mode_index = 0;
+/** Index of THE GAMER in the main menu (see poom_menu_icons.cpp). */
+#define POOM_MENU_MODE_GAMER 2U
 static volatile uint8_t s_flash_timer = 0;
 
 static volatile uint8_t s_sub_mode = 0;
@@ -426,6 +431,34 @@ static void draw_footer_(const char *left, const char *right)
     if (right)
     {
         draw_text_(80, 56, right, WHITE, BLACK);
+    }
+}
+
+/** Draws the three controls using the same compact font and key glyphs as NFC. */
+static void draw_submenu_footer_(bool reordering)
+{
+    const char *const controls[3] = {
+        reordering ? "|MOVE" : "|CHOOSE",
+        reordering ? "[SAVE" : "[SEL",
+        reordering ? "]CANCEL" : ">MOVE",
+    };
+    int16_t widths[3];
+    int16_t total = 0;
+
+    poom_arduboy_fill_rect(0, 54, ARDUBOY_WIDTH, 10, BLACK);
+
+    for (size_t i = 0; i < 3U; ++i)
+    {
+        widths[i] = poom_ui_text_width(controls[i]);
+        total = (int16_t)(total + widths[i]);
+    }
+
+    const int16_t gap = (int16_t)((124 - total) / 2);
+    int16_t x = 2;
+    for (size_t i = 0; i < 3U; ++i)
+    {
+        poom_ui_text_draw(x, 56, controls[i], WHITE);
+        x = (int16_t)(x + widths[i] + gap);
     }
 }
 
@@ -1135,6 +1168,18 @@ static void action_wardrive_node_(void)
 }
 
 /**
+ * @brief Internal helper for `action_polterpoom`.
+ *
+ * @return void
+ */
+static void action_polterpoom_(void)
+{
+    detach_menu_();
+    vTaskDelay(pdMS_TO_TICKS(180U));
+    menu_polterpoom_show();
+}
+
+/**
  * @brief Internal helper for `action_imu_monitor`.
  *
  * @return void
@@ -1291,6 +1336,7 @@ static const poom_menu_item_t s_apps_beast[] = {
 
 static const poom_menu_item_t s_apps_zen[] = {
     {"MIDI", action_midi_},
+    {"POLTERPOOM", action_polterpoom_},
 //    {"HARMONY", action_midi_harmony_},
 //    {"TONE", action_tone_},
     {"CONTROL", action_control_music_},
@@ -1644,7 +1690,7 @@ static void render_submenu_(void)
         draw_text_((sel && s_reordering) ? 10 : 2, y, sub->items[menu_order_index_(s_sub_mode, idx)].label, fg, bg);
     }
 
-    draw_footer_(s_reordering ? "A SAVE" : "A SEL", s_reordering ? "B CANCEL" : (s_sub_mode < MENU_ORDER_MODES ? "R MOVE" : "B BACK"));
+    draw_submenu_footer_(s_reordering);
     poom_arduboy_display();
 }
 
@@ -2115,6 +2161,13 @@ void app_poom_menu_principal(void)
 #if CONFIG_IDF_TARGET_ESP32C5
     power_load_timeout_();
 #endif
+
+    /* Leaving a game with the exit combo lands back in THE GAMER, not the main screen. */
+    if (poom_boot_policy_returned_from_game())
+    {
+        s_mode_index = POOM_MENU_MODE_GAMER;
+        enter_submenu_();
+    }
 
     (void)xTaskCreate(menu_task_, "poom_menu", 4096, NULL, 5, &s_menu_task);
 
