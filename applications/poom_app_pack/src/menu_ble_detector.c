@@ -1440,7 +1440,17 @@ static void menu_ble_detector_button_cb_(const poom_sbus_msg_t *msg, void *user_
         return;
     }
     (void)memcpy(&event, msg->data, sizeof(event));
-    if(event.event != BUTTON_SINGLE_CLICK)
+    if(s_screen == MENU_BLE_DETECTOR_SCREEN_ALIAS)
+    {
+        /* Keyboard shortcuts: tap B deletes, hold B goes back, hold A is OK. */
+        const uint8_t kb_key = poom_ui_keyboard_map_event(event.button, event.event);
+        if(kb_key == POOM_UI_KEYBOARD_KEY_NONE)
+        {
+            return;
+        }
+        event.button = kb_key;
+    }
+    else if(event.event != BUTTON_SINGLE_CLICK)
     {
         return;
     }

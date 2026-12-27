@@ -53,6 +53,7 @@ set(POOM_APP_PACK_REQUIRES
     esp_wifi
     i2c
     ir
+    poom_ir_aircon
     mbedtls
     poom_nfc
     poom_picopass

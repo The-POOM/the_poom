@@ -29,6 +29,24 @@ The current codebase is centered on these areas:
 - drone scan and emulation helpers
 - host export paths for PCAP and live Wireshark analysis
 
+## Community Games & Apps
+
+Discover, download, and install games and applications created
+by the POOM community.
+
+### Jay Chugstein's Collection
+
+A collection of free POOM apps and Arduboy games adapted for
+POOM, with direct installation from your web browser.
+
+- [POOM Apps](https://jaychugstein.github.io/POOM-Apps/)
+- [Arduboy Games Collection](https://jaychugstein.github.io/POOM-Apps/#arduboy)
+
+Created and maintained by [@jaychugstein](https://github.com/jaychugstein).
+
+Want to share your own games or apps? Join our
+[Community Discussions](https://github.com/The-POOM/the_poom/discussions).
+
 ## Platform
 
 - Framework: ESP-IDF `v6.1.0`

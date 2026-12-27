@@ -23,8 +23,21 @@ Header:
 Typical caller flow uses:
 
 * `poom_ui_keyboard_init()`
+* `poom_ui_keyboard_map_event()`
 * `poom_ui_keyboard_handle_button()`
 * `poom_ui_keyboard_draw()`
+
+`poom_ui_keyboard_map_event()` turns a raw `input/button` event into a keyboard key:
+
+| Event | Result |
+| --- | --- |
+| Single click of `B` | `POOM_UI_KEYBOARD_KEY_DELETE` (backspace) |
+| Single click of any other button | That button |
+| Long press start of `A` | `POOM_UI_KEYBOARD_KEY_OK` (accept) |
+| Long press start of `B` | `BTN_B` (the caller's back/cancel) |
+| Anything else | `POOM_UI_KEYBOARD_KEY_NONE` (ignore) |
+
+Pass any result except `POOM_UI_KEYBOARD_KEY_NONE` and `BTN_B` to `poom_ui_keyboard_handle_button()`.
 
 ## Runtime Behavior
 
@@ -37,9 +50,12 @@ The keyboard provides:
 * space,
 * `ABC` / `123` mode switch,
 * caps toggle,
-* `OK` accept action.
+* `OK` accept action,
+* shortcuts: tap `B` to backspace, hold `A` to accept, hold `B` to go back.
 
-The caller owns the surrounding screen state and decides what `B` means, usually cancel/back.
+The footer shows `B:DEL` and `HOLD A:GO`. Holds use the button driver's long-press time (1.5 s).
+
+The caller owns the surrounding screen state and decides what going back means, usually cancel/back.
 
 ## Runtime Flow
 
@@ -53,7 +69,7 @@ flowchart TD
     F --> G{Action?}
     G -- None --> C
     G -- Accept --> H[Caller starts connect or continues flow]
-    E --> I{B pressed?}
+    E --> I{B held?}
     I -- Yes --> J[Caller cancels or goes back]
     I -- No --> C
 ```
@@ -62,4 +78,5 @@ flowchart TD
 
 * `poom_ui_keyboard_draw()` renders the full modal and calls `poom_arduboy_display()`.
 * Maximum text length is controlled by the caller through `text_cap`.
+* While the keyboard is open, the caller's button subscription must let both `BUTTON_SINGLE_CLICK` and `BUTTON_LONG_PRESS_START` through to `poom_ui_keyboard_map_event()`.
 * The same keyboard state struct can be reused across menus and apps.
