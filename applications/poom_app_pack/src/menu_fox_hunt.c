@@ -120,11 +120,18 @@ static const char *const s_main_items[] = {
 #define FOX_MAIN_COUNT (4)
 #define FOX_OPT_COUNT  (2)
 
-/* Audio volume and LED brightness are 0..100% in 20% steps. Adjusted on the
+/* Audio volume and LED brightness are 0..100% in 10% steps. Adjusted on the
  * OPTIONS screen (LEFT/RIGHT) and live during a hunt (UP/DOWN = volume,
  * LEFT/RIGHT = brightness). 100% brightness maps to WS2812 level 200. */
-#define FOX_PCT_STEP     (20)
+#define FOX_PCT_STEP     (10)
 #define FOX_BRIGHT_255(pct) ((uint8_t)((pct) * 2))
+
+/* Holding A on its own for this long on the hunting screen turns the screen
+ * 180 degrees, so the POOM can be held with its antenna end pointing away
+ * from the user, toward the target. Works for hunts started from WIFI DETECT,
+ * BLE DETECT and the Wi-Fi observer too. Remembered in fox_prefs. Only the
+ * hunting screen is ever turned: menus and lists always stay upright. */
+#define FOX_FLIP_HOLD_US (2000000LL)
 
 #define FOX_VISIBLE_ROWS (4)
 #define FOX_LIST_MAX     (16)
@@ -177,9 +184,11 @@ static int64_t s_cancel_back_ignore_until_us;
 static int s_sel;
 static int s_scroll;
 
-/* audio volume + LED brightness, 0..100 in 20% steps. */
+/* audio volume + LED brightness, 0..100 in 10% steps. */
 static int s_vol_pct = 40;
 static int s_bright_pct = 40;
+/* screen turned 180 degrees (hold A for 2 s to toggle). */
+static volatile bool s_flip_180;
 /* Only non-sensitive presentation preferences are stored in this namespace. */
 static void fox_preferences_load_(void)
 {
@@ -188,15 +197,37 @@ static void fox_preferences_load_(void)
     uint8_t value;
     if (nvs_get_u8(handle, "volume", &value) == ESP_OK && value <= 100) s_vol_pct = value;
     if (nvs_get_u8(handle, "led", &value) == ESP_OK && value <= 100) s_bright_pct = value;
+    if (nvs_get_u8(handle, "flip", &value) == ESP_OK && value <= 1) s_flip_180 = (value == 1U);
     nvs_close(handle);
 }
+/* The buzzer is a piezo driven by a square wave, and its volume is set by
+ * the PWM duty. Loudness does not follow the duty in a straight line: the
+ * main tone grows like sin(pi * duty), so the top half of a linear scale
+ * barely changes while the bottom steps jump. Above 25% duty the 2nd
+ * overtone (which can land on the piezo's loud resonant spot for the hunt
+ * pitches) gets weaker again, so a higher setting can even sound quieter.
+ * This table keeps the duty at or below 25% and makes each 10% step about
+ * 2.5 dB louder than the last, so every step is a similar, never-quieter
+ * change. Values are buzzer drive in tenths of a percent (1000 = 50% duty). */
+static const uint16_t s_vol_permille[11] = {
+    0U, 34U, 45U, 60U, 80U, 107U, 144U, 193U, 260U, 356U, 500U};
+
+static void fox_buzzer_volume_(int pct)
+{
+    int idx = (pct + 5) / 10;
+    if (idx < 0) { idx = 0; }
+    if (idx > 10) { idx = 10; }
+    buzzer_set_volume_permille(s_vol_permille[idx]);
+}
+
 static void fox_preferences_save_(void)
 {
     nvs_handle_t handle;
     if (nvs_open("fox_prefs", NVS_READWRITE, &handle) != ESP_OK) return;
     esp_err_t a = nvs_set_u8(handle, "volume", (uint8_t)s_vol_pct);
     esp_err_t b = nvs_set_u8(handle, "led", (uint8_t)s_bright_pct);
-    if (a == ESP_OK && b == ESP_OK) (void)nvs_commit(handle);
+    esp_err_t c = nvs_set_u8(handle, "flip", s_flip_180 ? 1U : 0U);
+    if (a == ESP_OK && b == ESP_OK && c == ESP_OK) (void)nvs_commit(handle);
     nvs_close(handle);
 }
 
@@ -237,6 +268,9 @@ static volatile bool s_deauth_on;
 static volatile bool s_toggle_deauth;  /* A+UP: toggle constant deauth */
 static volatile bool s_burst_deauth;   /* A+DOWN: one manual deauth nudge */
 static volatile bool s_a_held;         /* A held = FN modifier (chord) */
+static int64_t s_a_down_us;            /* when the current A hold started */
+static volatile bool s_a_chord_used;   /* A was used as a chord this hold */
+static volatile bool s_a_flip_done;    /* this hold already flipped the screen */
 static int64_t s_last_deauth_us;
 static fox_screen_t s_hunt_return = SCR_MAIN;
 static bool s_start_in_hunt;           /* launched straight into the hunt screen */
@@ -1056,6 +1090,9 @@ static void fox_draw_hunt_(bool searching, const char *lvl_name, float heat,
 
 static void fox_enter_screen_(fox_screen_t scr)
 {
+    /* Only the hunting screen uses the saved flip; every other screen
+     * (menu, options, lists) is drawn upright. */
+    poom_arduboy_set_rotate_180((scr == SCR_HUNT) && s_flip_180);
     s_screen = scr;
     s_sel = 0;
     s_scroll = 0;
@@ -1225,7 +1262,31 @@ static void fox_task_(void *arg)
         s_back_pressed = false;
         rstpk = s_reset_peak_requested;
         s_reset_peak_requested = false;
+        /* Hold A alone for 2 s on the hunting screen: turn the screen
+         * 180 degrees (once per hold). */
+        bool flip_now = false;
+        if ((s_screen == SCR_HUNT) && s_a_held && !s_a_chord_used && !s_a_flip_done &&
+            ((esp_timer_get_time() - s_a_down_us) >= FOX_FLIP_HOLD_US))
+        {
+            s_a_flip_done = true;
+            flip_now = true;
+        }
         portEXIT_CRITICAL(&s_lock);
+
+        if (flip_now)
+        {
+            s_flip_180 = !s_flip_180;
+            poom_arduboy_set_rotate_180(s_flip_180);
+            fox_preferences_save_();
+            (void)snprintf(s_hud, sizeof(s_hud), "%s",
+                           s_flip_180 ? "SCREEN FLIPPED" : "SCREEN NORMAL");
+            s_hud_until_us = esp_timer_get_time() + 1200000LL;
+            if (s_vol_pct > 0)
+            {
+                fox_buzzer_volume_(s_vol_pct);
+                buzzer_tone(1800U, 40U);
+            }
+        }
 
         fox_screen_t scr = s_screen;
 
@@ -1268,7 +1329,7 @@ static void fox_task_(void *arg)
                 if (s_sel == 0)
                 {
                     /* Preview the new volume with a short beep. */
-                    buzzer_set_volume(v);
+                    fox_buzzer_volume_(v);
                     if (v > 0) { buzzer_tone(2200U, 40U); }
                 }
                 else
@@ -1435,7 +1496,7 @@ static void fox_task_(void *arg)
                 }
             }
 
-            /* Live tuning: UP/DOWN = volume, LEFT/RIGHT = brightness (20% steps). */
+            /* Live tuning: UP/DOWN = volume, LEFT/RIGHT = brightness (10% steps). */
             if (delta != 0)
             {
                 s_vol_pct += (-delta) * FOX_PCT_STEP; /* UP(delta<0) raises volume */
@@ -1529,7 +1590,7 @@ static void fox_task_(void *arg)
                     ((now_us - last_beep_us) >= ((int64_t)s_level_beep_ms[level] * 1000LL)))
                 {
                     last_beep_us = now_us;
-                    buzzer_set_volume(s_vol_pct);
+                    fox_buzzer_volume_(s_vol_pct);
                     buzzer_tone(s_level_beep_hz[level], FOX_BEEP_MS);
                 }
             }
@@ -1547,7 +1608,7 @@ static void fox_task_(void *arg)
                     ((now_us - last_beep_us) >= ((int64_t)s_level_beep_ms[level] * 1000LL)))
                 {
                     last_beep_us = now_us;
-                    buzzer_set_volume(s_vol_pct);
+                    fox_buzzer_volume_(s_vol_pct);
                     buzzer_tone(s_level_beep_hz[level], FOX_BEEP_MS);
                 }
             }
@@ -1575,6 +1636,7 @@ static void fox_task_(void *arg)
     }
     buzzer_tone(0U, 0U);
     buzzer_set_volume(100U); /* restore full volume for other apps. */
+    poom_arduboy_set_rotate_180(false); /* other apps always draw upright. */
     if (s_led_ok)
     {
         ws2812_clear(&s_strip);
@@ -1623,27 +1685,53 @@ static void fox_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
     (void)memcpy(&ev, msg->data, sizeof(ev));
     if(ev.button == BUTTON_A)
     {
-        if(ev.event == BUTTON_PRESS_DOWN) s_a_held = true;
+        portENTER_CRITICAL(&s_lock);
+        if(ev.event == BUTTON_PRESS_DOWN)
+        {
+            s_a_held = true;
+            s_a_down_us = esp_timer_get_time();
+            s_a_chord_used = false;
+            s_a_flip_done = false;
+        }
         else if(ev.event == BUTTON_PRESS_UP) s_a_held = false;
+        portEXIT_CRITICAL(&s_lock);
+    }
+    else if((ev.event == BUTTON_PRESS_DOWN) && s_a_held)
+    {
+        /* Another button went down while A is held: A is being used as the
+         * FN modifier (e.g. A+UP), so this hold must not flip the screen. */
+        s_a_chord_used = true;
     }
     if(ev.event != BUTTON_SINGLE_CLICK) return;
 
+    /* With the hunting screen turned 180 degrees the D-pad is upside down
+     * too, so swap UP/DOWN and LEFT/RIGHT to keep "up" meaning up on screen. */
+    uint8_t button = ev.button;
+    if(s_flip_180 && (s_screen == SCR_HUNT))
+    {
+        if(button == BUTTON_UP) button = BUTTON_DOWN;
+        else if(button == BUTTON_DOWN) button = BUTTON_UP;
+        else if(button == BUTTON_LEFT) button = BUTTON_RIGHT;
+        else if(button == BUTTON_RIGHT) button = BUTTON_LEFT;
+    }
+
     portENTER_CRITICAL(&s_lock);
-    switch(ev.button)
+    const bool hunt_chord = (s_screen == SCR_HUNT) && s_a_held;
+    switch(button)
     {
         case BUTTON_UP:
-            if((s_screen == SCR_HUNT) && s_a_held) s_toggle_deauth = true;
+            if(hunt_chord) s_toggle_deauth = true;
             else s_nav_delta -= 1;
             break;
         case BUTTON_DOWN:
-            if((s_screen == SCR_HUNT) && s_a_held) s_burst_deauth = true;
+            if(hunt_chord) s_burst_deauth = true;
             else s_nav_delta += 1;
             break;
         case BUTTON_LEFT:
-            if(!((s_screen == SCR_HUNT) && s_a_held)) { s_level_delta -= 1; s_toggle_label = true; }
+            if(!hunt_chord) { s_level_delta -= 1; s_toggle_label = true; }
             break;
         case BUTTON_RIGHT:
-            if(!((s_screen == SCR_HUNT) && s_a_held)) s_level_delta += 1;
+            if(!hunt_chord) s_level_delta += 1;
             break;
         case BUTTON_A:
             if(s_screen != SCR_HUNT) s_select_pressed = true;
@@ -1681,6 +1769,9 @@ static void fox_reset_state_(void)
     s_toggle_deauth = false;
     s_burst_deauth = false;
     s_a_held = false;
+    s_a_down_us = 0;
+    s_a_chord_used = false;
+    s_a_flip_done = false;
     s_screen = SCR_MAIN;
     s_sel = 0;
     s_scroll = 0;

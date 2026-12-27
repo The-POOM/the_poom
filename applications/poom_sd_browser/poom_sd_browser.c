@@ -9,8 +9,10 @@
 #include <string.h>
 
 #include "Arduboy2.h"
+#include "esp_timer.h"
 #include "poom_sd_browser_storage.h"
 #include "poom_sbus.h"
+#include "poom_ui_menu.h"
 #include "sd_card.h"
 
 #if POOM_SD_BROWSER_ENABLE_LOG
@@ -66,15 +68,16 @@
 #define BUTTON_SINGLE_CLICK (4U)
 #endif
 
-#define POOM_SD_BROWSER_MAX_ROWS (4U)
-#define POOM_SD_BROWSER_ITEM_LINE_MAX_LEN (21U)
-#define POOM_SD_BROWSER_ITEM_NAME_VISIBLE_CHARS (19U)
-#define POOM_SD_BROWSER_FILE_NAME_MAX_LEN (40U)
-#define POOM_SD_BROWSER_FILE_DETAIL_NAME_VISIBLE_CHARS (12U)
 #define POOM_SD_BROWSER_HEADER_H (11)
-#define POOM_SD_BROWSER_LIST_Y0 (14)
-#define POOM_SD_BROWSER_ROW_STEP (10)
-#define POOM_SD_BROWSER_ROW_HILITE_H (9)
+#define POOM_SD_BROWSER_COMPACT_ROWS (5U)
+#define POOM_SD_BROWSER_COMPACT_ROW_Y (12)
+#define POOM_SD_BROWSER_COMPACT_ROW_STEP (9)
+#define POOM_SD_BROWSER_COMPACT_TEXT_X (18)
+#define POOM_SD_BROWSER_COMPACT_TEXT_WIDTH (101)
+#define POOM_SD_BROWSER_DETAIL_TEXT_WIDTH (118)
+#define POOM_SD_BROWSER_SCROLL_TOPIC "poom/sd_browser/scroll"
+#define POOM_SD_BROWSER_SCROLL_STEP_US (350000ULL)
+#define POOM_SD_BROWSER_SCROLL_PAUSE_STEPS (3U)
 
 typedef struct
 {
@@ -89,8 +92,6 @@ static bool s_buttons_subscribed = false;
 static bool s_file_details_mode = false;
 static bool s_error_mode = false;
 static size_t s_list_offset = 0U;
-static char s_selected_file_name[POOM_SD_BROWSER_FILE_NAME_MAX_LEN + 1U] = {0};
-static size_t s_selected_file_size = 0U;
 static poom_sd_browser_exit_cb_t s_exit_callback = NULL;
 static void* s_exit_callback_ctx = NULL;
 
@@ -99,6 +100,15 @@ static poom_sd_browser_filter_cb_t s_filter_cb = NULL;
 static void* s_filter_ctx = NULL;
 static poom_sd_browser_file_selected_cb_t s_file_selected_cb = NULL;
 static void* s_file_selected_ctx = NULL;
+static esp_timer_handle_t s_scroll_timer = NULL;
+static bool s_scroll_subscribed = false;
+static uint32_t s_scroll_generation = 0U;
+static size_t s_scroll_phase = 0U;
+
+static esp_err_t poom_sd_browser_draw_list_(const poom_sd_browser_storage_t* storage);
+static esp_err_t poom_sd_browser_draw_file_details_(void);
+static void poom_sd_browser_update_scroll_timer_(void);
+static void poom_sd_browser_stop_scroll_(void);
 
 /**
  * @brief Internal helper for `poom_sd_browser_filter_bridge`.
@@ -242,54 +252,6 @@ static void poom_sd_browser_format_header_title_(const poom_sd_browser_storage_t
 }
 
 /**
- * @brief Formats file name for details screen keeping extension when possible.
- *
- * @param[in] input_name Source file name.
- * @param[out] out_name Output formatted name.
- * @param[in] out_name_len Output buffer length.
- * @return esp_err_t
- */
-static esp_err_t poom_sd_browser_format_file_detail_name_(const char* input_name, char* out_name, size_t out_name_len)
-{
-    size_t input_len;
-    const char* dot_ptr;
-    size_t ext_len;
-    size_t prefix_len;
-
-    if((input_name == NULL) || (out_name == NULL) || (out_name_len == 0U))
-    {
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    input_len = strlen(input_name);
-    if(input_len <= POOM_SD_BROWSER_FILE_DETAIL_NAME_VISIBLE_CHARS)
-    {
-        (void)strlcpy(out_name, input_name, out_name_len);
-        return ESP_OK;
-    }
-
-    dot_ptr = strrchr(input_name, '.');
-    if((dot_ptr != NULL) && (dot_ptr > input_name))
-    {
-        ext_len = strlen(dot_ptr);
-        if(ext_len < (POOM_SD_BROWSER_FILE_DETAIL_NAME_VISIBLE_CHARS - 3U))
-        {
-            prefix_len = POOM_SD_BROWSER_FILE_DETAIL_NAME_VISIBLE_CHARS - 3U - ext_len;
-            snprintf(out_name, out_name_len, "%.*s...%s", (int)prefix_len, input_name, dot_ptr);
-            return ESP_OK;
-        }
-    }
-
-    snprintf(
-        out_name,
-        out_name_len,
-        "%.*s...",
-        (int)(POOM_SD_BROWSER_FILE_DETAIL_NAME_VISIBLE_CHARS - 3U),
-        input_name);
-    return ESP_OK;
-}
-
-/**
  * @brief Draws a centered status message screen.
  *
  * @param[in] line0 Top line text.
@@ -353,12 +315,13 @@ static esp_err_t poom_sd_browser_draw_mount_error_(esp_err_t err)
  */
 static esp_err_t poom_sd_browser_sync_offset_(const poom_sd_browser_storage_t* storage)
 {
+    const size_t visible_rows = POOM_SD_BROWSER_COMPACT_ROWS;
     if(storage == NULL)
     {
         return ESP_ERR_INVALID_ARG;
     }
 
-    if(storage->items_count <= POOM_SD_BROWSER_MAX_ROWS)
+    if(storage->items_count <= visible_rows)
     {
         s_list_offset = 0U;
         return ESP_OK;
@@ -368,12 +331,283 @@ static esp_err_t poom_sd_browser_sync_offset_(const poom_sd_browser_storage_t* s
     {
         s_list_offset = storage->selected_index;
     }
-    else if(storage->selected_index >= (s_list_offset + POOM_SD_BROWSER_MAX_ROWS))
+    else if(storage->selected_index >= (s_list_offset + visible_rows))
     {
-        s_list_offset = storage->selected_index - (POOM_SD_BROWSER_MAX_ROWS - 1U);
+        s_list_offset = storage->selected_index - (visible_rows - 1U);
     }
 
     return ESP_OK;
+}
+
+/**
+ * @brief Copy a file name using only supported menu glyphs and a pixel limit.
+ * @param[out] out Destination buffer.
+ * @param[in] out_size Destination capacity, including the terminator.
+ * @param[in] text Source file name or directory name.
+ * @param[in] max_width Maximum text width in pixels.
+ */
+static void poom_sd_browser_compact_text_(char* out, size_t out_size, const char* text, int16_t max_width)
+{
+    size_t length = 0U;
+    bool truncated = false;
+    if(out_size == 0U)
+    {
+        return;
+    }
+    out[0] = '\0';
+    while((text != NULL) && (*text != '\0') && (length + 1U < out_size))
+    {
+        const char c = *text++;
+        out[length] = (c == ' ') ? c : ((poom_ui_glyph_get(c) != NULL) ? c : '?');
+        out[length + 1U] = '\0';
+        if(poom_ui_text_width(out) > max_width)
+        {
+            out[length] = '\0';
+            truncated = true;
+            break;
+        }
+        length++;
+    }
+    if((text != NULL) && (*text != '\0'))
+    {
+        truncated = true;
+    }
+    if(truncated && (out_size >= 4U))
+    {
+        while((length + 4U > out_size) || (poom_ui_text_width(out) + 6 > max_width))
+        {
+            if(length == 0U)
+            {
+                return;
+            }
+            out[--length] = '\0';
+        }
+        (void)memcpy(&out[length], "...", 4U);
+    }
+}
+
+/**
+ * @brief Measure a name after applying the compact font's character fallback.
+ * @param[in] text File or directory name.
+ * @return Width in pixels.
+ */
+static int16_t poom_sd_browser_name_width_(const char* text)
+{
+    int16_t width = 0;
+    if(text == NULL)
+    {
+        return 0;
+    }
+    for(; *text != '\0'; text++)
+    {
+        const poom_ui_glyph_t* glyph = poom_ui_glyph_get(*text);
+        if((*text != ' ') && (glyph == NULL))
+        {
+            glyph = poom_ui_glyph_get('?');
+        }
+        width = (int16_t)(width + ((glyph != NULL) ? glyph->width : 2) + 1);
+    }
+    return (width > 0) ? (int16_t)(width - 1) : 0;
+}
+
+/**
+ * @brief Find the visible start of the selected name for the current animation.
+ * @param[in] name Original, unchanged file or directory name.
+ * @param[in] max_width Available width in pixels.
+ * @return Pointer into name at the first visible character.
+ */
+static const char* poom_sd_browser_scrolled_name_(const char* name, int16_t max_width)
+{
+    size_t last_offset = 0U;
+    while((name[last_offset] != '\0') &&
+          (poom_sd_browser_name_width_(name + last_offset) > max_width))
+    {
+        last_offset++;
+    }
+    if(last_offset == 0U)
+    {
+        return name;
+    }
+    const size_t cycle = last_offset + 2U * POOM_SD_BROWSER_SCROLL_PAUSE_STEPS;
+    const size_t phase = s_scroll_phase % cycle;
+    if(phase < POOM_SD_BROWSER_SCROLL_PAUSE_STEPS)
+    {
+        return name;
+    }
+    const size_t offset = phase - POOM_SD_BROWSER_SCROLL_PAUSE_STEPS;
+    return name + ((offset < last_offset) ? offset : last_offset);
+}
+
+/**
+ * @brief Queue a scroll tick for the browser's existing SBUS dispatcher.
+ * @param[in] arg Browser session generation captured when creating the timer.
+ */
+static void poom_sd_browser_scroll_timer_cb_(void* arg)
+{
+    const uint32_t generation = (uint32_t)(uintptr_t)arg;
+    (void)poom_sbus_publish(POOM_SD_BROWSER_SCROLL_TOPIC, &generation, sizeof(generation), 0);
+}
+
+/**
+ * @brief Redraw a long selected name in the same context as button events.
+ * @param[in] msg Scroll tick and originating session.
+ * @param[in] user Unused callback context.
+ */
+static void poom_sd_browser_scroll_event_cb_(const poom_sbus_msg_t* msg, void* user)
+{
+    uint32_t generation;
+    (void)user;
+    if((msg == NULL) || (msg->len != sizeof(generation)))
+    {
+        return;
+    }
+    (void)memcpy(&generation, msg->data, sizeof(generation));
+    if(!s_running || s_error_mode || (generation != s_scroll_generation))
+    {
+        return;
+    }
+    s_scroll_phase++;
+    if(s_file_details_mode)
+    {
+        (void)poom_sd_browser_draw_file_details_();
+    }
+    else
+    {
+        (void)poom_sd_browser_draw_list_(&s_storage);
+    }
+}
+
+/**
+ * @brief Start scrolling only when the selected name exceeds its available width.
+ */
+static void poom_sd_browser_update_scroll_timer_(void)
+{
+    const poom_sd_browser_storage_item_t* item = poom_sd_browser_storage_get_selected(&s_storage);
+    const int16_t width = s_file_details_mode ? POOM_SD_BROWSER_DETAIL_TEXT_WIDTH :
+                                               POOM_SD_BROWSER_COMPACT_TEXT_WIDTH;
+    const bool needs_scroll = s_running && !s_error_mode && (item != NULL) &&
+                              (poom_sd_browser_name_width_(item->name) > width);
+    if(!needs_scroll)
+    {
+        poom_sd_browser_stop_scroll_();
+        return;
+    }
+    if(s_scroll_timer == NULL)
+    {
+        if(!poom_sbus_subscribe_cb(POOM_SD_BROWSER_SCROLL_TOPIC, poom_sd_browser_scroll_event_cb_, NULL))
+        {
+            POOM_SD_BROWSER_PRINTF_W("could not subscribe to scroll updates");
+            return;
+        }
+        s_scroll_subscribed = true;
+        /* Reject queued ticks from any timer belonging to an earlier selection. */
+        s_scroll_generation++;
+        const esp_timer_create_args_t args = {
+            .callback = poom_sd_browser_scroll_timer_cb_,
+            .arg = (void*)(uintptr_t)s_scroll_generation,
+            .dispatch_method = ESP_TIMER_TASK,
+            .name = "sd_scroll",
+            .skip_unhandled_events = true,
+        };
+        if(esp_timer_create(&args, &s_scroll_timer) != ESP_OK)
+        {
+            (void)poom_sbus_unsubscribe_cb(POOM_SD_BROWSER_SCROLL_TOPIC, poom_sd_browser_scroll_event_cb_, NULL);
+            s_scroll_subscribed = false;
+            POOM_SD_BROWSER_PRINTF_W("could not create scroll timer");
+            return;
+        }
+    }
+    if(!esp_timer_is_active(s_scroll_timer) &&
+       (esp_timer_start_periodic(s_scroll_timer, POOM_SD_BROWSER_SCROLL_STEP_US) != ESP_OK))
+    {
+        POOM_SD_BROWSER_PRINTF_W("could not start scroll timer");
+    }
+}
+
+/**
+ * @brief Release the scroll timer and unsubscribe from its updates.
+ */
+static void poom_sd_browser_stop_scroll_(void)
+{
+    if(s_scroll_timer != NULL)
+    {
+        if(esp_timer_is_active(s_scroll_timer))
+        {
+            (void)esp_timer_stop(s_scroll_timer);
+        }
+        (void)esp_timer_delete(s_scroll_timer);
+        s_scroll_timer = NULL;
+    }
+    if(s_scroll_subscribed)
+    {
+        (void)poom_sbus_unsubscribe_cb(POOM_SD_BROWSER_SCROLL_TOPIC, poom_sd_browser_scroll_event_cb_, NULL);
+        s_scroll_subscribed = false;
+    }
+    s_scroll_phase = 0U;
+}
+
+/**
+ * @brief Draw a small folder or document icon for a directory entry.
+ * @param[in] y Top of the list row.
+ * @param[in] directory True for a folder, false for a file.
+ */
+static void poom_sd_browser_draw_compact_icon_(int16_t y, bool directory)
+{
+    if(directory)
+    {
+        poom_arduboy_fill_rect(6, (int16_t)(y + 1), 4, 2, WHITE);
+        poom_arduboy_fill_rect(6, (int16_t)(y + 2), 8, 5, WHITE);
+    }
+    else
+    {
+        poom_arduboy_fill_rect(7, (int16_t)(y + 1), 6, 6, WHITE);
+        poom_arduboy_draw_pixel(12, (int16_t)(y + 1), BLACK);
+    }
+}
+
+/**
+ * @brief Draw the compact directory list inside the shared POOM frame.
+ * @param[in] storage Current directory and selection.
+ */
+static void poom_sd_browser_draw_compact_list_(const poom_sd_browser_storage_t* storage)
+{
+    poom_ui_frame_t frame;
+    char title[22];
+    char text[POOM_SD_BROWSER_STORAGE_MAX_NAME_LEN + 1U];
+
+    poom_sd_browser_format_header_title_(storage, text, sizeof(text));
+    poom_sd_browser_compact_text_(title, sizeof(title), text, 120);
+    poom_arduboy_clear();
+    poom_ui_frame_init(&frame);
+    poom_ui_frame_header(&frame, title);
+
+    for(size_t row = 0U; row < POOM_SD_BROWSER_COMPACT_ROWS; row++)
+    {
+        const size_t index = s_list_offset + row;
+        if(index >= storage->items_count)
+        {
+            break;
+        }
+        const poom_sd_browser_storage_item_t* item = &storage->items[index];
+        const int16_t y = (int16_t)(POOM_SD_BROWSER_COMPACT_ROW_Y + row * POOM_SD_BROWSER_COMPACT_ROW_STEP);
+        poom_sd_browser_draw_compact_icon_(y, item->is_directory);
+        const char* name = (index == storage->selected_index) ?
+            poom_sd_browser_scrolled_name_(item->name, POOM_SD_BROWSER_COMPACT_TEXT_WIDTH) : item->name;
+        poom_sd_browser_compact_text_(text, sizeof(text), name, POOM_SD_BROWSER_COMPACT_TEXT_WIDTH);
+        poom_ui_text_draw(POOM_SD_BROWSER_COMPACT_TEXT_X, (int16_t)(y + 2), text, WHITE);
+        if(index == storage->selected_index)
+        {
+            poom_arduboy_fill_rect(3, y, 117, 8, INVERT);
+        }
+    }
+    if(storage->items_count == 0U)
+    {
+        poom_ui_text_draw(4, POOM_SD_BROWSER_COMPACT_ROW_Y, "EMPTY", WHITE);
+    }
+    poom_ui_scrollbar_draw(s_list_offset, POOM_SD_BROWSER_COMPACT_ROWS, storage->items_count);
+    poom_ui_frame_controls(&frame, "CHOOSE", "OPEN", "BACK");
+    poom_ui_frame_finish(&frame);
+    poom_arduboy_display();
 }
 
 /**
@@ -384,67 +618,13 @@ static esp_err_t poom_sd_browser_sync_offset_(const poom_sd_browser_storage_t* s
  */
 static esp_err_t poom_sd_browser_draw_list_(const poom_sd_browser_storage_t* storage)
 {
-    char header_title[22];
-    size_t row;
-
     if(storage == NULL)
     {
         return ESP_ERR_INVALID_ARG;
     }
-
     (void)poom_sd_browser_sync_offset_(storage);
-    poom_sd_browser_format_header_title_(storage, header_title, sizeof(header_title));
-
-    poom_arduboy_clear();
-    poom_arduboy_set_text_size(1);
-
-    poom_sd_browser_draw_header_(header_title);
-
-    if(storage->items_count == 0U)
-    {
-        poom_arduboy_set_cursor(38, 30);
-        (void)poom_arduboy_print(F("(empty)"));
-        poom_sd_browser_draw_text_row_("B:Back", 0, 7);
-        poom_arduboy_display();
-        return ESP_OK;
-    }
-
-    for(row = 0U; row < POOM_SD_BROWSER_MAX_ROWS; row++)
-    {
-        size_t index = s_list_offset + row;
-
-        if(index >= storage->items_count)
-        {
-            break;
-        }
-
-        {
-            char item_line[POOM_SD_BROWSER_ITEM_LINE_MAX_LEN + 1U];
-            const poom_sd_browser_storage_item_t* item = &storage->items[index];
-            const int16_t y = (int16_t)(POOM_SD_BROWSER_LIST_Y0 + row * POOM_SD_BROWSER_ROW_STEP);
-            const int visible_chars = item->is_directory ? (int)(POOM_SD_BROWSER_ITEM_NAME_VISIBLE_CHARS - 1U)
-                                                         : (int)POOM_SD_BROWSER_ITEM_NAME_VISIBLE_CHARS;
-
-            (void)snprintf(item_line,
-                           sizeof(item_line),
-                           "%.*s%s",
-                           visible_chars,
-                           item->name,
-                           item->is_directory ? "/" : "");
-            poom_arduboy_set_cursor(2, y);
-            (void)poom_arduboy_print(item_line);
-
-            if(index == storage->selected_index)
-            {
-                poom_arduboy_fill_rect(1, y - 1, (int16_t)(ARDUBOY_WIDTH - 2), POOM_SD_BROWSER_ROW_HILITE_H, INVERT);
-            }
-        }
-    }
-
-    poom_sd_browser_draw_text_row_("A:Open", 0, 7);
-    poom_sd_browser_draw_text_row_("B:Back", 76, 7);
-
-    poom_arduboy_display();
+    poom_sd_browser_draw_compact_list_(storage);
+    poom_sd_browser_update_scroll_timer_();
     return ESP_OK;
 }
 
@@ -455,35 +635,26 @@ static esp_err_t poom_sd_browser_draw_list_(const poom_sd_browser_storage_t* sto
  */
 static esp_err_t poom_sd_browser_draw_file_details_(void)
 {
-    char line_name[22];
+    poom_ui_frame_t frame;
+    char compact_name[POOM_SD_BROWSER_STORAGE_MAX_NAME_LEN + 1U];
     char line_size[22];
-    const int box_x = 2;
-    const int box_y = 18;
-    const int box_w = 124;
-    const int box_h = 34;
-    const int text_x = 6;
-
-    (void)poom_sd_browser_format_file_detail_name_(s_selected_file_name, line_name, sizeof(line_name));
-    snprintf(line_size, sizeof(line_size), "SIZE: %u B", (unsigned int)s_selected_file_size);
-
+    const poom_sd_browser_storage_item_t* item = poom_sd_browser_storage_get_selected(&s_storage);
+    if((item == NULL) || item->is_directory)
+    {
+        return ESP_ERR_NOT_FOUND;
+    }
+    const char* name = poom_sd_browser_scrolled_name_(item->name, POOM_SD_BROWSER_DETAIL_TEXT_WIDTH);
+    poom_sd_browser_compact_text_(compact_name, sizeof(compact_name), name, POOM_SD_BROWSER_DETAIL_TEXT_WIDTH);
+    (void)snprintf(line_size, sizeof(line_size), "SIZE: %u B", (unsigned int)item->file_size_bytes);
     poom_arduboy_clear();
-    poom_arduboy_set_text_size(1);
-
-    poom_sd_browser_draw_header_("FILE");
-    poom_arduboy_draw_rect((int16_t)box_x, (int16_t)box_y, (int16_t)box_w, (int16_t)box_h, WHITE);
-    poom_sd_browser_draw_text_row_(line_name, (int16_t)text_x, 3);
-    poom_sd_browser_draw_text_row_(line_size, (int16_t)text_x, 5);
-    if(s_file_selected_cb != NULL)
-    {
-        poom_sd_browser_draw_text_row_("A:Select", 0, 7);
-        poom_sd_browser_draw_text_row_("B:Back", 76, 7);
-    }
-    else
-    {
-        poom_sd_browser_draw_text_row_("B:Back", 0, 7);
-    }
+    poom_ui_frame_init(&frame);
+    poom_ui_frame_header(&frame, "FILE");
+    poom_ui_text_draw(4, 15, compact_name, WHITE);
+    poom_ui_text_draw(4, 26, line_size, WHITE);
+    poom_ui_frame_controls(&frame, NULL, (s_file_selected_cb != NULL) ? "SELECT" : NULL, "BACK");
+    poom_ui_frame_finish(&frame);
     poom_arduboy_display();
-
+    poom_sd_browser_update_scroll_timer_();
     return ESP_OK;
 }
 
@@ -527,9 +698,6 @@ static esp_err_t poom_sd_browser_open_selected_(void)
             return ESP_ERR_NOT_FOUND;
         }
 
-        strncpy(s_selected_file_name, item->name, sizeof(s_selected_file_name) - 1U);
-        s_selected_file_name[sizeof(s_selected_file_name) - 1U] = '\0';
-        s_selected_file_size = item->file_size_bytes;
         s_file_details_mode = true;
         return poom_sd_browser_draw_file_details_();
     }
@@ -546,6 +714,7 @@ static esp_err_t poom_sd_browser_open_selected_(void)
 static esp_err_t poom_sd_browser_emit_file_selected_(void)
 {
     char abs_path[POOM_SD_BROWSER_STORAGE_MAX_PATH_LEN];
+    const poom_sd_browser_storage_item_t* item = poom_sd_browser_storage_get_selected(&s_storage);
 
     if(s_file_selected_cb == NULL)
     {
@@ -553,12 +722,12 @@ static esp_err_t poom_sd_browser_emit_file_selected_(void)
     }
 
     abs_path[0] = '\0';
-    if((s_storage.current_path[0] == '\0') || (s_selected_file_name[0] == '\0'))
+    if((s_storage.current_path[0] == '\0') || (item == NULL) || item->is_directory || (item->name[0] == '\0'))
     {
         return ESP_ERR_INVALID_STATE;
     }
 
-    int written = snprintf(abs_path, sizeof(abs_path), "%s/%s", s_storage.current_path, s_selected_file_name);
+    int written = snprintf(abs_path, sizeof(abs_path), "%s/%s", s_storage.current_path, item->name);
     if((written < 0) || ((size_t)written >= sizeof(abs_path)))
     {
         return ESP_ERR_INVALID_SIZE;
@@ -623,6 +792,8 @@ static esp_err_t poom_sd_browser_handle_button_event_(const poom_sd_browser_butt
     {
         return ESP_OK;
     }
+
+    s_scroll_phase = 0U;
 
     if(s_error_mode)
     {
@@ -740,6 +911,8 @@ esp_err_t poom_sd_browser_start_ex(const poom_sd_browser_config_t* config)
         return ESP_OK;
     }
 
+    s_scroll_generation++;
+    s_scroll_phase = 0U;
     s_error_mode = false;
 
     (void)poom_sd_browser_draw_status_("Mounting SD...", "Please wait", false);
@@ -833,6 +1006,9 @@ esp_err_t poom_sd_browser_stop(void)
         return ESP_OK;
     }
 
+    s_running = false;
+    poom_sd_browser_stop_scroll_();
+
     if(s_buttons_subscribed)
     {
         (void)poom_sbus_unsubscribe_cb("input/button", poom_sd_browser_button_topic_handler_, "poom_sd_browser");
@@ -845,8 +1021,6 @@ esp_err_t poom_sd_browser_stop(void)
     s_file_details_mode = false;
     s_error_mode = false;
     s_list_offset = 0U;
-    s_running = false;
-
     POOM_SD_BROWSER_PRINTF_I("stopped");
     return ESP_OK;
 }

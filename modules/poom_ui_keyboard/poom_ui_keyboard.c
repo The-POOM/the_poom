@@ -29,6 +29,14 @@
 #define BTN_DOWN (5U)
 #endif
 
+/* Values of button_event_t in the espressif/button component. */
+#ifndef BUTTON_SINGLE_CLICK
+#define BUTTON_SINGLE_CLICK (4U)
+#endif
+#ifndef BUTTON_LONG_PRESS_START
+#define BUTTON_LONG_PRESS_START (7U)
+#endif
+
 #define POOM_UI_KB_COLS (16)
 #define POOM_UI_KB_CELL_W (8)
 #define POOM_UI_KB_CELL_H (10)
@@ -401,6 +409,17 @@ poom_ui_keyboard_action_t poom_ui_keyboard_handle_button(poom_ui_keyboard_t *kb,
         kb->cursor = kb->text_len;
     }
 
+    /* Shortcuts from poom_ui_keyboard_map_event() work in either focus. */
+    if(button == POOM_UI_KEYBOARD_KEY_DELETE)
+    {
+        poom_ui_keyboard_backspace_(kb);
+        return action;
+    }
+    if(button == POOM_UI_KEYBOARD_KEY_OK)
+    {
+        return POOM_UI_KEYBOARD_ACTION_ACCEPT;
+    }
+
     /* Address-bar focus: LEFT/RIGHT move the text cursor, DOWN returns to keys. */
     if(kb->field_focused)
     {
@@ -499,6 +518,26 @@ poom_ui_keyboard_action_t poom_ui_keyboard_handle_button(poom_ui_keyboard_t *kb,
     }
 
     return action;
+}
+
+uint8_t poom_ui_keyboard_map_event(uint8_t button, uint8_t event)
+{
+    if(event == BUTTON_SINGLE_CLICK)
+    {
+        return (button == BTN_B) ? POOM_UI_KEYBOARD_KEY_DELETE : button;
+    }
+    if(event == BUTTON_LONG_PRESS_START)
+    {
+        if(button == BTN_A)
+        {
+            return POOM_UI_KEYBOARD_KEY_OK;
+        }
+        if(button == BTN_B)
+        {
+            return BTN_B;
+        }
+    }
+    return POOM_UI_KEYBOARD_KEY_NONE;
 }
 
 /**
@@ -655,9 +694,9 @@ void poom_ui_keyboard_draw(const poom_ui_keyboard_t *kb)
     }
     else
     {
-        (void)poom_arduboy_print(F("A:TYPE UP:EDIT"));
-        poom_arduboy_set_cursor(92, 56);
-        (void)poom_arduboy_print(F("OK:GO"));
+        (void)poom_arduboy_print(F("B:DEL"));
+        poom_arduboy_set_cursor(74, 56);
+        (void)poom_arduboy_print(F("HOLD A:GO"));
     }
 
     poom_arduboy_display();

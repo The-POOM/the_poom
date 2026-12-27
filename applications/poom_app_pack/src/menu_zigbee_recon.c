@@ -377,8 +377,17 @@ static void button_(const poom_sbus_msg_t* m, void* u)
         return;
     memcpy(&e, m->data, sizeof(e));
     portENTER_CRITICAL(&s_button_lock);
-    if(e.event == BUTTON_SINGLE_CLICK && s_accept_buttons && s_btnq)
-        (void)xQueueSend(s_btnq, &e, 0);
+    if(s_accept_buttons && s_btnq)
+    {
+        // Keyboard shortcuts: tap B deletes, hold B goes back, hold A is OK.
+        if(s_view == VIEW_LABEL || s_view == VIEW_INPUT)
+        {
+            e.button = poom_ui_keyboard_map_event(e.button, e.event);
+            e.event = BUTTON_SINGLE_CLICK;
+        }
+        if(e.event == BUTTON_SINGLE_CLICK && e.button != POOM_UI_KEYBOARD_KEY_NONE)
+            (void)xQueueSend(s_btnq, &e, 0);
+    }
     portEXIT_CRITICAL(&s_button_lock);
 }
 static void frame_(const char* title)

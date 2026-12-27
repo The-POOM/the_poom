@@ -93,6 +93,12 @@ uint8_t *poom_arduboy_get_buffer(void);
 // Optional runtime override for SH1106 column shift (circular).
 void poom_arduboy_set_x_shift(int8_t shift);
 
+// Optional 180-degree rotation of what is sent to the panel. Drawing
+// coordinates stay the same; only poom_arduboy_display() output is turned.
+// Off by default. An app that turns it on should turn it off when it exits.
+void poom_arduboy_set_rotate_180(bool rotated);
+bool poom_arduboy_get_rotate_180(void);
+
 #ifdef __cplusplus
 }
 #endif

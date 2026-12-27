@@ -42,6 +42,16 @@ void buzzer_tone(uint32_t freq_hz, uint32_t duration_ms);
  */
 void buzzer_set_volume(uint8_t percent);
 
+/**
+ * @brief Same as @ref buzzer_set_volume, in tenths of a percent.
+ *
+ * For callers that need finer steps at the quiet end (for example a
+ * perceptual volume table). 1000 is full drive (50%% duty); 0 is silent.
+ *
+ * @param permille Volume in the range 0..1000 (values above 1000 are clamped).
+ */
+void buzzer_set_volume_permille(uint16_t permille);
+
 #ifdef __cplusplus
 }
 #endif
