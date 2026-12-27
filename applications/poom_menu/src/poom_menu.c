@@ -114,6 +114,11 @@
 #define POOM_MENU_ANIM_SHIFT 0
 #endif
 
+/* Set to 1 to include the local firmware-update menu and its web assets. */
+#ifndef POOM_MENU_ENABLE_DFU
+#define POOM_MENU_ENABLE_DFU 0
+#endif
+
 #ifndef POOM_MENU_FLASH_FRAMES
 #define POOM_MENU_FLASH_FRAMES 6
 #endif
@@ -1051,6 +1056,7 @@ static void action_tv_off_(void)
 }
 
 
+#if POOM_MENU_ENABLE_DFU
 /**
  * @brief Internal helper for `action_dfu`.
  *
@@ -1062,6 +1068,7 @@ static void action_dfu_(void)
     vTaskDelay(pdMS_TO_TICKS(180U));
     dfu_start_task();
 }
+#endif
 
 /**
  * @brief Internal helper for `action_fw_info`.
@@ -1370,7 +1377,9 @@ static const poom_menu_item_t s_apps_maker[] = {
 
 static const poom_menu_item_t s_apps_settings[] = {
     {s_btn_sound_label, action_btn_sound_toggle_},
+#if POOM_MENU_ENABLE_DFU
     {"DFU", action_dfu_},
+#endif
     {"FW INFO", action_fw_info_},
     {"MOVE MENU", action_open_reorder_picker_},
     {"RESET ORDER", action_confirm_reset_menu_order_},

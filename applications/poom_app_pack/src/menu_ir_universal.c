@@ -27,6 +27,7 @@
 #include "poom_secrets_store.h"
 #include "poom_sbus.h"
 #include "poom_ui_keyboard.h"
+#include "poom_ui_menu.h"
 #include "sd_card.h"
 
 #define POOM_MENU_RESUME_TOPIC "poom/menu/resume"
@@ -77,6 +78,20 @@
 #define MENU_IR_UNIV_TEXT_X (6)
 #define MENU_IR_UNIV_ROW0_Y (16)
 #define MENU_IR_UNIV_ROW_STEP (10)
+
+/* Grid coordinates are drawn before poom_ui_frame_finish() lifts the content. */
+#define MENU_IR_UNIV_GRID_COLUMNS (3U)
+#define MENU_IR_UNIV_GRID_ROWS (2U)
+#define MENU_IR_UNIV_GRID_X (3)
+#define MENU_IR_UNIV_GRID_Y (15)
+#define MENU_IR_UNIV_GRID_CELL_WIDTH (38)
+#define MENU_IR_UNIV_GRID_CELL_HEIGHT (14)
+#define MENU_IR_UNIV_GRID_COLUMN_STEP (40)
+#define MENU_IR_UNIV_GRID_ROW_STEP (18)
+#define MENU_IR_UNIV_GRID_DETAIL_Y (50)
+#define MENU_IR_UNIV_GRID_TEXT_INSET (2)
+#define MENU_IR_UNIV_GRID_REFRESH_MS (250U)
+#define MENU_IR_UNIV_GRID_SCROLL_MS (400U)
 
 #define MENU_IR_UNIV_NEC_CLK_HZ (1000000U)
 #define MENU_IR_UNIV_NEC_CARRIER_HZ (38000U)
@@ -175,6 +190,10 @@ typedef struct
     uint8_t learn_target_selected;
     uint8_t emulator_mapped_count;
     uint8_t sd_selected;
+    uint8_t sd_first_row;
+    TickType_t sd_text_started;
+    TickType_t sd_status_started;
+    const char* sd_status;
 
     bool left_down;
     bool right_down;
@@ -220,7 +239,6 @@ static void menu_ir_univ_launch_sd_browser_and_handover_(void);
 static void menu_ir_univ_sd_set_title_from_text_(const char* text);
 static void menu_ir_univ_sd_set_title_from_comment_(const char* line);
 static void menu_ir_univ_sd_set_title_from_path_(const char* abs_path);
-static void menu_ir_univ_draw_sd_header_(void);
 
 static void menu_ir_univ_draw_main_(uint8_t selected);
 static void menu_ir_univ_draw_learn_target_(uint8_t selected);
@@ -422,229 +440,244 @@ static void menu_ir_univ_draw_status_(const char* line1, const char* line2, cons
 }
 
 /**
- * @brief Draws the current menu state.
- *
- * @param[in] selected Parameter passed to the helper.
- * @return void
+ * @brief Draw an IR selection menu with the same frame and controls as NFC.
+ * @param[in] title Menu header.
+ * @param[in] labels Menu entries, owned by the caller.
+ * @param[in] count Number of entries.
+ * @param[in] selected Selected entry.
+ * @param[in] action Label for the A button.
+ * @param[in] back Label for the B button.
+ */
+static void menu_ir_univ_draw_list_(const char* title, const char* const* labels,
+                                    size_t count, uint8_t selected,
+                                    const char* action, const char* back)
+{
+    poom_ui_frame_t frame;
+    const poom_ui_list_t list = {
+        .items = labels,
+        .count = count,
+        .selected = selected,
+        .visible_rows = 5U,
+    };
+
+    poom_arduboy_clear();
+    poom_arduboy_set_text_size(1);
+    poom_ui_frame_init(&frame);
+    poom_ui_frame_header(&frame, title);
+    poom_ui_list_draw(&list);
+    poom_ui_frame_controls(&frame, "CHOOSE", action, back);
+    poom_ui_frame_finish(&frame);
+    poom_arduboy_display();
+}
+
+/**
+ * @brief Draw the IR Universal main menu.
+ * @param[in] selected Selected main-menu entry.
  */
 static void menu_ir_univ_draw_main_(uint8_t selected)
 {
-    const int16_t list_y0 = 14;
-    const int16_t row_step = 10;
-    const int16_t row_h = 9;
-
-    poom_arduboy_clear();
-    poom_arduboy_set_text_size(1);
-
-    menu_ir_univ_draw_header_(F("IR UNIVERSAL"));
-
-    poom_arduboy_draw_rect(0, MENU_IR_UNIV_BOX_Y, ARDUBOY_WIDTH, MENU_IR_UNIV_BOX_H, WHITE);
-
-    poom_arduboy_set_cursor(2, list_y0);
-    (void)poom_arduboy_print(F("LEARN SIGNAL"));
-
-    poom_arduboy_set_cursor(2, (int16_t)(list_y0 + row_step));
-    (void)poom_arduboy_print(F("NEW REMOTE"));
-
-    poom_arduboy_set_cursor(2, (int16_t)(list_y0 + (int16_t)row_step * 2));
-    (void)poom_arduboy_print(F("REMOTE MODE"));
-
-    poom_arduboy_set_cursor(2, (int16_t)(list_y0 + (int16_t)row_step * 3));
-    (void)poom_arduboy_print(F("FLIPPER FILE"));
-
-    poom_arduboy_fill_rect(
-        0,
-        (int16_t)(list_y0 + (int16_t)row_step * (int16_t)selected - 1),
-        ARDUBOY_WIDTH,
-        row_h,
-        INVERT);
-
-    poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(F("A:SELECT"));
-    poom_arduboy_set_cursor(72, 56);
-    (void)poom_arduboy_print(F("B:EXIT"));
-
-    poom_arduboy_display();
-}
-
-static void menu_ir_univ_draw_learn_target_(uint8_t selected)
-{
-    const int16_t list_y0 = 18;
-    const int16_t row_step = 14;
-
-    poom_arduboy_clear();
-    poom_arduboy_set_text_size(1);
-    menu_ir_univ_draw_header_(F("LEARN TO"));
-    poom_arduboy_draw_rect(0, MENU_IR_UNIV_BOX_Y, ARDUBOY_WIDTH, MENU_IR_UNIV_BOX_H, WHITE);
-
-    poom_arduboy_set_cursor(2, list_y0);
-    (void)poom_arduboy_print(F("EMBEDDED REMOTE"));
-    poom_arduboy_set_cursor(2, (int16_t)(list_y0 + row_step));
-    (void)poom_arduboy_print(F("SD IR FILE"));
-    poom_arduboy_fill_rect(0, (int16_t)(list_y0 + (int16_t)selected * row_step - 1),
-                           ARDUBOY_WIDTH, 11, INVERT);
-
-    poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(F("A:SELECT"));
-    poom_arduboy_set_cursor(72, 56);
-    (void)poom_arduboy_print(F("B:BACK"));
-    poom_arduboy_display();
+    const char* const labels[] = {"LEARN SIGNAL", "NEW REMOTE", "REMOTE MODE", "FLIPPER FILE"};
+    menu_ir_univ_draw_list_("IR UNIVERSAL", labels, sizeof(labels) / sizeof(labels[0]),
+                            selected, "SELECT", "EXIT");
 }
 
 /**
- * @brief Draws the current menu state.
+ * @brief Draw the destination selector for a learned signal.
+ * @param[in] selected Selected destination.
+ */
+static void menu_ir_univ_draw_learn_target_(uint8_t selected)
+{
+    const char* const labels[] = {"EMBEDDED REMOTE", "SD IR FILE"};
+    menu_ir_univ_draw_list_("LEARN TO", labels, sizeof(labels) / sizeof(labels[0]),
+                            selected, "SELECT", "BACK");
+}
+
+/**
+ * @brief Copy displayable text without exceeding a pixel width.
  *
- * @param[in] s Parameter passed to the helper.
- * @return void
+ * Unsupported characters, including the menu's inline control markers, are
+ * replaced with a question mark so file names cannot draw control icons.
+ * @param[out] out Destination buffer.
+ * @param[in] out_size Destination capacity, including the terminator.
+ * @param[in] text Source text.
+ * @param[in] max_width Maximum width in pixels.
+ */
+static void menu_ir_univ_sd_fit_text_(char* out, size_t out_size, const char* text, int16_t max_width)
+{
+    size_t length = 0U;
+
+    if(out_size == 0U)
+    {
+        return;
+    }
+    out[0] = '\0';
+    while((text != NULL) && (*text != '\0') && (length + 1U < out_size))
+    {
+        const char c = *text++;
+        out[length] = (c == ' ') ? c : ((poom_ui_glyph_get(c) != NULL) ? c : '?');
+        out[length + 1U] = '\0';
+        if(poom_ui_text_width(out) > max_width)
+        {
+            out[length] = '\0';
+            break;
+        }
+        length++;
+    }
+}
+
+/**
+ * @brief Draw the SD remote grid using the shared POOM frame.
+ * @param[in] s Current selection, viewport and transmission status.
  */
 static void menu_ir_univ_draw_sd_commands_(const menu_ir_univ_state_t* s)
 {
-    const uint8_t visible_rows = 3U;
-    const int16_t list_y0 = (int16_t)(MENU_IR_UNIV_ROW0_Y + 2);
-    const int16_t row_step = 9;
-    const int16_t row_h = 8;
-    uint8_t scroll = 0U;
+    poom_ui_frame_t frame;
+    char title[MENU_IR_UNIV_SD_TITLE_MAX + 1U];
+    char counter[12];
+    char label[MENU_IR_UNIV_SD_NAME_MAX + 1U];
+    const size_t total_rows = (s_menu_ir_univ_sd_cmd_count + MENU_IR_UNIV_GRID_COLUMNS - 1U) /
+                              MENU_IR_UNIV_GRID_COLUMNS;
 
     poom_arduboy_clear();
-    poom_arduboy_set_text_size(1);
+    poom_ui_frame_init(&frame);
+    (void)snprintf(counter, sizeof(counter), "%u/%u",
+                   (unsigned)((s_menu_ir_univ_sd_cmd_count > 0U) ? s->sd_selected + 1U : 0U),
+                   (unsigned)s_menu_ir_univ_sd_cmd_count);
+    menu_ir_univ_sd_fit_text_(title, sizeof(title),
+                              (s_menu_ir_univ_sd_title[0] != '\0') ? s_menu_ir_univ_sd_title : "IR SD",
+                              (int16_t)(116 - poom_ui_text_width(counter)));
+    poom_ui_frame_header(&frame, title);
+    frame.right = counter;
+    poom_ui_frame_controls(&frame, "<|NAV", "SEND", "BACK");
 
-    menu_ir_univ_draw_sd_header_();
-    poom_arduboy_draw_rect(0, MENU_IR_UNIV_BOX_Y, ARDUBOY_WIDTH, MENU_IR_UNIV_BOX_H, WHITE);
-
-    if((s_menu_ir_univ_sd_cmd_count == 0U) || (s == NULL))
+    for(size_t row = 0U; row < MENU_IR_UNIV_GRID_ROWS; row++)
     {
-        poom_arduboy_set_cursor(MENU_IR_UNIV_TEXT_X, MENU_IR_UNIV_ROW0_Y);
-        (void)poom_arduboy_print(F("No commands"));
-        poom_arduboy_set_cursor(0, 56);
-        (void)poom_arduboy_print(F("B:BACK"));
-        poom_arduboy_display();
-        return;
-    }
-
-    if(s_menu_ir_univ_sd_cmd_count > visible_rows)
-    {
-        if(s->sd_selected >= visible_rows)
+        for(size_t col = 0U; col < MENU_IR_UNIV_GRID_COLUMNS; col++)
         {
-            scroll = (uint8_t)(s->sd_selected - visible_rows + 1U);
-        }
-
-        const uint8_t max_scroll = (uint8_t)(s_menu_ir_univ_sd_cmd_count - visible_rows);
-        if(scroll > max_scroll)
-        {
-            scroll = max_scroll;
-        }
-    }
-
-    for(uint8_t row = 0U; row < visible_rows; row++)
-    {
-        const uint8_t idx = (uint8_t)(scroll + row);
-        if(idx >= s_menu_ir_univ_sd_cmd_count)
-        {
-            break;
-        }
-
-        const int16_t y = (int16_t)(list_y0 + (int16_t)row * row_step);
-        const ir_file_command_t* cmd = &s_menu_ir_univ_sd_cmds[idx];
-
-        poom_arduboy_set_cursor(2, y);
-        (void)poom_arduboy_print(cmd->name);
-
-        if(idx == s->sd_selected)
-        {
-            poom_arduboy_fill_rect(1, y, (int16_t)(ARDUBOY_WIDTH - 2), row_h, INVERT);
+            const size_t idx = (s->sd_first_row + row) * MENU_IR_UNIV_GRID_COLUMNS + col;
+            if(idx >= s_menu_ir_univ_sd_cmd_count)
+            {
+                break;
+            }
+            const int16_t x = (int16_t)(MENU_IR_UNIV_GRID_X + col * MENU_IR_UNIV_GRID_COLUMN_STEP);
+            const int16_t y = (int16_t)(MENU_IR_UNIV_GRID_Y + row * MENU_IR_UNIV_GRID_ROW_STEP);
+            const bool selected = idx == s->sd_selected;
+            if(selected)
+            {
+                poom_arduboy_fill_rect(x, y, MENU_IR_UNIV_GRID_CELL_WIDTH, MENU_IR_UNIV_GRID_CELL_HEIGHT, WHITE);
+            }
+            else
+            {
+                poom_arduboy_draw_rect(x, y, MENU_IR_UNIV_GRID_CELL_WIDTH, MENU_IR_UNIV_GRID_CELL_HEIGHT, WHITE);
+            }
+            menu_ir_univ_sd_fit_text_(label, sizeof(label), s_menu_ir_univ_sd_cmds[idx].name,
+                                      MENU_IR_UNIV_GRID_CELL_WIDTH - 2 * MENU_IR_UNIV_GRID_TEXT_INSET);
+            poom_ui_text_draw((int16_t)(x + (MENU_IR_UNIV_GRID_CELL_WIDTH - poom_ui_text_width(label)) / 2),
+                              (int16_t)(y + 4), label, selected ? BLACK : WHITE);
         }
     }
 
-    poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(F("A:SEND"));
-    poom_arduboy_set_cursor(72, 56);
-    (void)poom_arduboy_print(F("B:BACK"));
+    if(s_menu_ir_univ_sd_cmd_count > 0U)
+    {
+        const char* detail = s_menu_ir_univ_sd_cmds[s->sd_selected].name;
+        if(s->sd_status != NULL)
+        {
+            detail = s->sd_status;
+        }
+        else
+        {
+            /* Scroll only if the complete, sanitized name does not fit. */
+            menu_ir_univ_sd_fit_text_(label, sizeof(label), detail, 116);
+            const size_t len = strlen(detail);
+            if((strlen(label) < len) && (len > 0U))
+            {
+                const TickType_t elapsed = xTaskGetTickCount() - s->sd_text_started;
+                const size_t offset = (size_t)(elapsed / pdMS_TO_TICKS(MENU_IR_UNIV_GRID_SCROLL_MS)) % (len + 1U);
+                detail += (offset < len) ? offset : 0U;
+            }
+        }
+        menu_ir_univ_sd_fit_text_(label, sizeof(label), detail, 116);
+        poom_ui_text_draw(4, MENU_IR_UNIV_GRID_DETAIL_Y, label, WHITE);
+    }
+    else
+    {
+        poom_ui_text_draw(4, MENU_IR_UNIV_GRID_Y, "NO COMMANDS", WHITE);
+    }
+    poom_ui_scrollbar_draw(s->sd_first_row, MENU_IR_UNIV_GRID_ROWS, total_rows);
+    poom_ui_frame_finish(&frame);
     poom_arduboy_display();
 }
 
 /**
- * @brief Draws the current menu state.
- *
- * @return void
+ * @brief Move through the remote grid and keep the selected row visible.
+ * @param[in,out] s Remote view state.
+ * @param[in] button Directional button that was pressed.
+ * @return True if the selection changed.
  */
-static void menu_ir_univ_draw_sd_header_(void)
+static bool menu_ir_univ_sd_move_(menu_ir_univ_state_t* s, uint8_t button)
 {
-    const char* title = (s_menu_ir_univ_sd_title[0] != '\0') ? s_menu_ir_univ_sd_title : "IR SD";
-    const size_t title_len = strlen(title);
-    const int16_t text_w = (int16_t)(title_len * 6U);
-    int16_t x = 2;
+    const unsigned count = s_menu_ir_univ_sd_cmd_count;
+    const unsigned selected = s->sd_selected;
+    unsigned next = selected;
 
-    if(text_w < (int16_t)(ARDUBOY_WIDTH - 4))
+    if(count == 0U)
     {
-        x = (int16_t)((ARDUBOY_WIDTH - text_w) / 2);
+        return false;
     }
-
-    poom_arduboy_set_cursor(x, 2);
-    (void)poom_arduboy_print(title);
-    poom_arduboy_fill_rect(0, 0, ARDUBOY_WIDTH, MENU_IR_UNIV_HEADER_H, INVERT);
+    if((button == BUTTON_LEFT) && (selected % MENU_IR_UNIV_GRID_COLUMNS > 0U))
+    {
+        next--;
+    }
+    else if((button == BUTTON_RIGHT) && (selected % MENU_IR_UNIV_GRID_COLUMNS < MENU_IR_UNIV_GRID_COLUMNS - 1U) &&
+            (selected + 1U < count))
+    {
+        next++;
+    }
+    else if((button == BUTTON_UP) && (selected >= MENU_IR_UNIV_GRID_COLUMNS))
+    {
+        next -= MENU_IR_UNIV_GRID_COLUMNS;
+    }
+    else if((button == BUTTON_DOWN) && (selected + MENU_IR_UNIV_GRID_COLUMNS < count))
+    {
+        next += MENU_IR_UNIV_GRID_COLUMNS;
+    }
+    else if((button == BUTTON_DOWN) && ((selected / MENU_IR_UNIV_GRID_COLUMNS) < ((count - 1U) / MENU_IR_UNIV_GRID_COLUMNS)))
+    {
+        next = count - 1U;
+    }
+    if(next == selected)
+    {
+        return false;
+    }
+    s->sd_selected = (uint8_t)next;
+    const unsigned row = next / MENU_IR_UNIV_GRID_COLUMNS;
+    if(row < s->sd_first_row)
+    {
+        s->sd_first_row = (uint8_t)row;
+    }
+    else if(row >= s->sd_first_row + MENU_IR_UNIV_GRID_ROWS)
+    {
+        s->sd_first_row = (uint8_t)(row - MENU_IR_UNIV_GRID_ROWS + 1U);
+    }
+    s->sd_text_started = xTaskGetTickCount();
+    s->sd_status = NULL;
+    return true;
 }
 
 /**
- * @brief Draws the current menu state.
- *
- * @param[in] selected Parameter passed to the helper.
- * @return void
+ * @brief Draw the physical-button selector for a learned signal.
+ * @param[in] selected Selected button.
+ * @param[in] raw True when the learned signal is raw.
  */
 static void menu_ir_univ_draw_assign_list_(uint8_t selected, bool raw)
 {
-    const int16_t list_y0 = 16;
-    const int16_t row_step = 12;
-    const int16_t row_h = 11;
-    const uint8_t visible_rows = 3U;
-    const uint8_t count = (uint8_t)(sizeof(s_menu_ir_univ_assign_buttons) / sizeof(s_menu_ir_univ_assign_buttons[0]));
-    uint8_t scroll = 0U;
-
-    poom_arduboy_clear();
-    poom_arduboy_set_text_size(1);
-
-    menu_ir_univ_draw_header_(raw ? F("BIND RAW") : F("BIND"));
-
-    poom_arduboy_draw_rect(0, MENU_IR_UNIV_BOX_Y, ARDUBOY_WIDTH, MENU_IR_UNIV_BOX_H, WHITE);
-
-    if(count > visible_rows)
+    const char* labels[sizeof(s_menu_ir_univ_assign_buttons) / sizeof(s_menu_ir_univ_assign_buttons[0])];
+    const size_t count = sizeof(labels) / sizeof(labels[0]);
+    for(size_t i = 0U; i < count; i++)
     {
-        if(selected >= visible_rows)
-        {
-            scroll = (uint8_t)(selected - visible_rows + 1U);
-        }
-
-        const uint8_t max_scroll = (uint8_t)(count - visible_rows);
-        if(scroll > max_scroll)
-        {
-            scroll = max_scroll;
-        }
+        labels[i] = menu_ir_univ_assign_label_((uint8_t)i);
     }
-
-    for(uint8_t row = 0U; row < visible_rows; row++)
-    {
-        const uint8_t idx = (uint8_t)(scroll + row);
-        if(idx >= count)
-        {
-            break;
-        }
-
-        const int16_t y = (int16_t)(list_y0 + (int16_t)row * row_step);
-
-        poom_arduboy_set_cursor(2, y);
-        (void)poom_arduboy_print(menu_ir_univ_assign_label_(idx));
-
-        if(idx == selected)
-        {
-            poom_arduboy_fill_rect(0, (int16_t)(y - 1), ARDUBOY_WIDTH, row_h, INVERT);
-        }
-    }
-
-    poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(F("A:SAVE"));
-    poom_arduboy_set_cursor(72, 56);
-    (void)poom_arduboy_print(F("B:BACK"));
-
-    poom_arduboy_display();
+    menu_ir_univ_draw_list_(raw ? "BIND RAW" : "BIND", labels, count, selected, "SAVE", "BACK");
 }
 
 /**
@@ -1684,6 +1717,7 @@ static void menu_ir_univ_task_(void* arg)
     bool transmitter_ready = false;
     ir_rcv_config_t receiver_cfg;
     ir_tx_config_t transmitter_cfg;
+    TickType_t sd_last_refresh = xTaskGetTickCount();
 
     (void)arg;
 
@@ -1757,6 +1791,8 @@ static void menu_ir_univ_task_(void* arg)
         {
             s.screen = MENU_IR_UNIV_SCREEN_SD_COMMANDS;
             s.sd_selected = 0U;
+            s.sd_first_row = 0U;
+            s.sd_text_started = xTaskGetTickCount();
             menu_ir_univ_draw_sd_commands_(&s);
         }
         else
@@ -2292,32 +2328,24 @@ static void menu_ir_univ_task_(void* arg)
         }
         else if(s.screen == MENU_IR_UNIV_SCREEN_SD_COMMANDS)
         {
+            const TickType_t now = xTaskGetTickCount();
+            if((s.sd_status != NULL) && ((now - s.sd_status_started) >= pdMS_TO_TICKS(MENU_IR_UNIV_STATUS_HOLD_MS)))
+            {
+                s.sd_status = NULL;
+                s.sd_text_started = now;
+            }
+            if((now - sd_last_refresh) >= pdMS_TO_TICKS(MENU_IR_UNIV_GRID_REFRESH_MS))
+            {
+                menu_ir_univ_draw_sd_commands_(&s);
+                sd_last_refresh = now;
+            }
             if(got_button && (button_msg.event == BUTTON_SINGLE_CLICK))
             {
-                if(button_msg.button == BUTTON_UP)
+                if((button_msg.button == BUTTON_UP) || (button_msg.button == BUTTON_DOWN) ||
+                   (button_msg.button == BUTTON_LEFT) || (button_msg.button == BUTTON_RIGHT))
                 {
-                    if(s_menu_ir_univ_sd_cmd_count > 0U)
+                    if(menu_ir_univ_sd_move_(&s, button_msg.button))
                     {
-                        if(s.sd_selected == 0U)
-                        {
-                            s.sd_selected = (uint8_t)(s_menu_ir_univ_sd_cmd_count - 1U);
-                        }
-                        else
-                        {
-                            s.sd_selected--;
-                        }
-                        menu_ir_univ_draw_sd_commands_(&s);
-                    }
-                }
-                else if(button_msg.button == BUTTON_DOWN)
-                {
-                    if(s_menu_ir_univ_sd_cmd_count > 0U)
-                    {
-                        s.sd_selected++;
-                        if(s.sd_selected >= s_menu_ir_univ_sd_cmd_count)
-                        {
-                            s.sd_selected = 0U;
-                        }
                         menu_ir_univ_draw_sd_commands_(&s);
                     }
                 }
@@ -2332,8 +2360,8 @@ static void menu_ir_univ_task_(void* arg)
                             esp_err_t err = ir_tx_init(&transmitter, &transmitter_cfg, "ir_sd_tx");
                             if(err != ESP_OK)
                             {
-                                menu_ir_univ_draw_status_("IR TX FAIL", " ", "B:BACK");
-                                vTaskDelay(pdMS_TO_TICKS(140U));
+                                s.sd_status = "TX ERROR";
+                                s.sd_status_started = xTaskGetTickCount();
                                 menu_ir_univ_draw_sd_commands_(&s);
                                 continue;
                             }
@@ -2342,16 +2370,8 @@ static void menu_ir_univ_task_(void* arg)
 
                         esp_err_t send_err = menu_ir_univ_sd_send_(&transmitter, cmd);
 
-                        if(send_err == ESP_OK)
-                        {
-                            menu_ir_univ_draw_status_("SENT", " ", "B:BACK");
-                        }
-                        else
-                        {
-                            menu_ir_univ_draw_status_("SEND FAIL", " ", "B:BACK");
-                        }
-
-                        vTaskDelay(pdMS_TO_TICKS(140U));
+                        s.sd_status = (send_err == ESP_OK) ? "SENT" : "TX ERROR";
+                        s.sd_status_started = xTaskGetTickCount();
                         menu_ir_univ_draw_sd_commands_(&s);
                     }
                 }

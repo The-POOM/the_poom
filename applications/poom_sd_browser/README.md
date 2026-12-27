@@ -35,6 +35,8 @@ Behavior:
 - If selected item is a folder, browser enters that folder.
 - If selected item is a file, browser shows file details.
 - At SD root, pressing back exits browser and triggers optional exit callback.
+- Directories and files appear in a compact POOM list with distinct icons.
+- The selected long name scrolls automatically in the list and file details.
 
 ## Public API
 

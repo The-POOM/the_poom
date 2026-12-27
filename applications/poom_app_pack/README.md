@@ -85,7 +85,6 @@ The following tables follow the `s_apps_*` list order in
 | Menu option | Function | Screen |
 | --- | --- | --- |
 | `BTN SOUND ON/OFF` | Enables or disables button sound and stores the preference. Its label follows the current state; the action happens in the launcher itself. | [poom_menu.c](../poom_menu/src/poom_menu.c) |
-| `DFU` | Starts firmware update, shows connection information and progress. A successful update restarts the device. | [menu_dfu.c](src/menu_dfu.c) |
 | `FW INFO` | Shows firmware version and build data, together with OTA partition information. | [menu_fw_info.c](src/menu_fw_info.c) |
 | `WI-FI` | Scans networks, accepts credentials, connects, and saves connection settings. | [menu_poom_wifi_scan.c](src/menu_poom_wifi_scan.c) |
 | `SD` | Opens the SD card file and folder browser. | [menu_sd_browser.c](src/menu_sd_browser.c) |
@@ -93,7 +92,7 @@ The following tables follow the `s_apps_*` list order in
 
 ### Implemented but disabled menu options
 
-These entries are commented out in `poom_menu.c`, so they are not shown while navigating:
+These entries are disabled in `poom_menu.c`, so they are not shown while navigating:
 
 | Category | Option | Implemented function |
 | --- | --- | --- |
@@ -102,6 +101,7 @@ These entries are commented out in `poom_menu.c`, so they are not shown while na
 | THE GAMER | `BREAKOUT` | Opens the [poom_breakout](../poom_breakout/) game. |
 | THE MAKER | `BLE SCAN` | Opens the BLE device scanner in [menu_ble_scan.c](src/menu_ble_scan.c). |
 | THE MAKER | `DRONE ID` | Opens the Remote ID screen in [menu_poom_droneid.c](src/menu_poom_droneid.c). |
+| SETTINGS | `DFU` | Starts the local firmware-update workflow. Set `POOM_MENU_ENABLE_DFU` to `1` in [poom_menu.c](../poom_menu/src/poom_menu.c) to enable it. |
 | SETTINGS | `IMU` | Shows motion-sensor readings. See [menu_imu_monitor.c](src/menu_imu_monitor.c). |
 | SETTINGS | `LED RGB` | Adjusts red, green, and blue channels of the WS2812 LED. See [menu_ws2812_color.c](src/menu_ws2812_color.c). |
 | SETTINGS | `BOOT` | Restarts the device through the launcher action. |
@@ -552,6 +552,7 @@ This section expands each app with:
 - Exit/return: toggles immediately without leaving the Settings list.
 
 #### DFU (`menu_dfu.c`, `dfu_start_task()`)
+- Availability: disabled by default to reduce firmware size.
 - What it is: device firmware update (DFU) modal UI.
 - Subsystems: `poom_fw_update` + `dfu` + `poom_dfu_log` (uses a local update flow, typically via `poom.local`).
 - UI: shows the AP SSID/password to connect to, then progress/status screens.
