@@ -38,6 +38,7 @@ list(REMOVE_DUPLICATES POOM_APP_PACK_SRCS)
 
 set(POOM_APP_PACK_REQUIRES
     app_update
+    chameleon_link
     nvs_flash
     button_driver
     buzzer
