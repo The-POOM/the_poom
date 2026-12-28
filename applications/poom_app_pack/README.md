@@ -441,7 +441,7 @@ This section expands each app with:
 #### MIDI (`menu_midi.c`, `menu_midi_init()`)
 - What it is: BLE MIDI controller / performance UI.
 - Subsystems: `ble_midi`, `poom_motion_midi`, `i2c` (hardware inputs), SBUS buttons.
-- UI: on-device controller screen; behavior depends on current MIDI mapping/profile.
+- UI: DRUM and MELODY performance screens with separate settings and calibration.
 - I/O: BLE MIDI output; OLED status.
 - Exit/return: exits to launcher and publishes `poom/menu/resume`.
 

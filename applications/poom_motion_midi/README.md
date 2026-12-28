@@ -103,14 +103,19 @@ The internal task runs periodically and executes one motion-processing step per 
 
 ## Button and Display Behavior
 
-The menu keeps the existing POOM layout: `BLE: CONNECTED` or `BLE: PAIRING`, three scrolling option rows with inverted selection, and `B:BACK` in the footer.
+The POOM MIDI menu contains DRUM, MELODY and CALIBRATION. Starting the app
+automatically calibrates the IMU before the menu is available. Each instrument
+opens its performance screen directly; LEFT or RIGHT opens its settings.
 
-* **UP / DOWN:** select a row.
-* **LEFT / RIGHT:** change the selected value.
-* **A:** performs the action shown in the footer.
-* **B:** exits to ZEN from the normal screen, help screen, calibration screen, and error screen.
+* **UP / DOWN:** choose an entry in the main menu or settings.
+* **LEFT / RIGHT:** open settings from performance or change a setting.
+* **A:** select a main-menu entry; in performance, arm/pause DRUM or hold to play MELODY.
+* **B:** return to the previous screen, or exit to ZEN from the main menu,
+  calibration or error screen.
 
-Navigation or a parameter change pauses output. Settings are held in RAM and are not saved across reboot.
+Entering settings or leaving performance pauses output. DRUM remains disarmed
+when returning to performance. The melody gate is released on A-up even after
+a screen transition. Settings remain in RAM and are not saved across reboot.
 
 ## DRUM Mode
 
@@ -118,7 +123,7 @@ DRUM starts paused. Select the sound, press A to arm, and strike downward. The s
 
 The detector projects linear acceleration against the calibrated gravity direction, so the upward return stroke does not trigger another hit. It uses a short 20 ms peak window, a 120 ms minimum interval, and 40 ms of quiet motion before rearming. The response curve maps hit strength to MIDI velocity 30–127.
 
-The header shows `ARMED`, `PAUSE`, or the last strike velocity briefly. `NOTE OFF` is scheduled after 35 ms.
+The performance screen shows the selected sound, armed state and the last strike velocity briefly. `NOTE OFF` is scheduled after 35 ms.
 
 ## MELODY Mode
 
@@ -129,7 +134,7 @@ Tilt selects a note without playing. Hold A to send `NOTE ON`; release A to send
 * Available scales are major pentatonic, minor pentatonic, major, and minor.
 * Tonic, octave, and velocity intensity are configurable.
 
-The tilt range is approximately −30 to +30 degrees around the calibrated posture. Smoothing and two-degree hysteresis prevent note chatter near boundaries. The header shows the selected pitch, or the sounding pitch with `*` while A is held. MIDI notes are clamped to 0–127.
+The tilt range is approximately −30 to +30 degrees around the calibrated posture. Smoothing and two-degree hysteresis prevent note chatter near boundaries. The performance screen shows the selected or sounding pitch, the scale, root, play style and local note state. MIDI notes are clamped to 0–127.
 
 ## Calibration and Sensor Handling
 
@@ -145,7 +150,7 @@ The MIDI profile uses the IMU at 104 Hz with a faster accelerometer LPF path for
 * MELODY output uses **channel 1**.
 * BLE connection status is displayed separately from musical feedback.
 * Disconnecting clears the gate and armed state; reconnecting never resumes a held note automatically.
-* B always exits and releases active notes.
+* Leaving a performance screen releases active notes; B exits from the main menu.
 
 ## Logging
 

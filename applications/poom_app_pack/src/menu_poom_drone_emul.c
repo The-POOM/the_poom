@@ -17,6 +17,7 @@
 #include "poom_drone.h"
 #include "poom_drone_emul.h"
 #include "poom_sbus.h"
+#include "poom_ui_menu.h"
 
 #define POOM_MENU_RESUME_TOPIC "poom/menu/resume"
 
@@ -24,13 +25,16 @@
 #define MENU_DRONE_EMUL_STACK (3072U)
 #define MENU_DRONE_EMUL_PRIO (4U)
 
-#define HEADER_H (11)
-#define BOX_Y (12)
-#define BOX_H (40)
-
-#define TEXT_X (4)
-#define ROW0_Y (16)
-#define ROW_STEP (8)
+#define MENU_DRONE_EMUL_MIN_COUNT (1)
+#define MENU_DRONE_EMUL_MAX_COUNT (16)
+#define MENU_DRONE_EMUL_VALUE_RIGHT_X (117)
+#define MENU_DRONE_EMUL_LIST_FIRST_Y (12)
+#define MENU_DRONE_EMUL_LIST_ROW_STEP (9)
+#define MENU_DRONE_EMUL_LIST_VISIBLE_ROWS (5U)
+#define MENU_DRONE_EMUL_FONT_CHAR_WIDTH (6)
+#define MENU_DRONE_EMUL_INFO_X (5)
+#define MENU_DRONE_EMUL_LOCATION_Y (34)
+#define MENU_DRONE_EMUL_STATUS_Y (44)
 
 #ifndef BTN_A
 #define BTN_A (0U)
@@ -62,15 +66,13 @@ static bool s_action_requested = false;
 static bool s_input_dirty = false;
 static TaskHandle_t s_menu_task = NULL;
 static char s_sbus_user[] = "menu_poom_drone_emul";
-static char s_status[22] = "Press A to run";
+static char s_status[22] = "";
 static uint8_t s_selected = 0;
 
 typedef enum
 {
-    MENU_ITEM_STATE = 0,
-    MENU_ITEM_QTY,
+    MENU_ITEM_QTY = 0,
     MENU_ITEM_BLE,
-    MENU_ITEM_LOC,
     MENU_ITEM_COUNT,
 } menu_item_t;
 
@@ -93,18 +95,6 @@ static void menu_request_render_from_input_(void)
 }
 
 /**
- * @brief Draws the menu header.
- *
- * @return void
- */
-static void menu_draw_header_(void)
-{
-    poom_arduboy_set_cursor(37, 2);
-    (void)poom_arduboy_print(F("DRONE EMUL"));
-    poom_arduboy_fill_rect(0, 0, ARDUBOY_WIDTH, HEADER_H, INVERT);
-}
-
-/**
  * @brief Draws the current menu state.
  *
  * @param[in] running Parameter passed to the helper.
@@ -121,66 +111,73 @@ static void menu_draw_(bool running, const char *status_text)
     bool ble = false;
     (void)poom_drone_emul_get_ble_enabled(&ble);
 
-    char line_state[22];
-    char line_qty[22];
-    char line_ble[22];
-    char line_loc[22];
-    char line_hint[22];
+    char line_loc[32];
+    char line_qty[12];
+    const char *line_ble = ble ? "ON" : "OFF";
+    static const char *const items[] = {"DRONES", "BLE"};
+    const poom_ui_list_t list = {
+        .items = items,
+        .count = MENU_ITEM_COUNT,
+        .selected = s_selected,
+        .visible_rows = MENU_DRONE_EMUL_LIST_VISIBLE_ROWS,
+    };
+    poom_ui_frame_t frame;
 
-    (void)snprintf(line_state, sizeof(line_state), "State: %s", running ? "RUN" : "OFF");
-    (void)snprintf(line_qty, sizeof(line_qty), "Qty: %u", (unsigned)count);
-    (void)snprintf(line_ble, sizeof(line_ble), "BLE: %s", ble ? "ON" : "OFF");
-    (void)snprintf(line_loc, sizeof(line_loc), "Loc: %.2f, %.2f", lat, lon);
-    (void)snprintf(line_hint, sizeof(line_hint), "%.18s", (status_text != NULL) ? status_text : "");
+    (void)snprintf(line_qty, sizeof(line_qty), "%02u", (unsigned)count);
+    (void)snprintf(line_loc, sizeof(line_loc), "LOC: %.2f, %.2f", lat, lon);
 
     poom_arduboy_clear();
     poom_arduboy_set_text_size(1);
 
-    menu_draw_header_();
+    poom_ui_frame_init(&frame);
+    poom_ui_frame_header(&frame, "DRONE EMUL");
+    frame.right = running ? "RUN" : "IDLE";
 
-    poom_arduboy_draw_rect(0, BOX_Y, ARDUBOY_WIDTH, BOX_H, WHITE);
-
-    const int16_t y_items[MENU_ITEM_COUNT] = {
-        ROW0_Y,
-        (int16_t)(ROW0_Y + ROW_STEP),
-        (int16_t)(ROW0_Y + 2 * ROW_STEP),
-        (int16_t)(ROW0_Y + 3 * ROW_STEP),
-    };
-
-    poom_arduboy_set_cursor(TEXT_X, ROW0_Y);
-    (void)poom_arduboy_print(line_state);
-
-    poom_arduboy_set_cursor(TEXT_X, (int16_t)(ROW0_Y + ROW_STEP));
+    /* Draw values before the list so selection inverts the entire row. */
+    poom_arduboy_set_cursor((int16_t)(MENU_DRONE_EMUL_VALUE_RIGHT_X -
+                                      strlen(line_qty) * MENU_DRONE_EMUL_FONT_CHAR_WIDTH),
+                            MENU_DRONE_EMUL_LIST_FIRST_Y);
     (void)poom_arduboy_print(line_qty);
-
-    poom_arduboy_set_cursor(TEXT_X, (int16_t)(ROW0_Y + 2 * ROW_STEP));
+    poom_arduboy_set_cursor((int16_t)(MENU_DRONE_EMUL_VALUE_RIGHT_X -
+                                      strlen(line_ble) * MENU_DRONE_EMUL_FONT_CHAR_WIDTH),
+                            MENU_DRONE_EMUL_LIST_FIRST_Y + MENU_DRONE_EMUL_LIST_ROW_STEP);
     (void)poom_arduboy_print(line_ble);
-
-    poom_arduboy_set_cursor(TEXT_X, (int16_t)(ROW0_Y + 3 * ROW_STEP));
-    (void)poom_arduboy_print(line_loc);
-
-    if (s_selected < MENU_ITEM_COUNT)
+    poom_ui_list_draw(&list);
+    poom_ui_text_draw(MENU_DRONE_EMUL_INFO_X, MENU_DRONE_EMUL_LOCATION_Y, line_loc, WHITE);
+    if ((status_text != NULL) && (status_text[0] != '\0'))
     {
-        poom_arduboy_fill_rect(1, (int16_t)(y_items[s_selected] - 1), ARDUBOY_WIDTH - 2, 9, INVERT);
+        poom_ui_text_draw(MENU_DRONE_EMUL_INFO_X, MENU_DRONE_EMUL_STATUS_Y, status_text, WHITE);
     }
-
-    (void)line_hint;
-
-    poom_arduboy_set_cursor(0, 56);
-    (void)poom_arduboy_print(F("LR:SET"));
-    poom_arduboy_set_cursor(42, 56);
-    (void)poom_arduboy_print(F("UD:SEL"));
-    poom_arduboy_set_cursor(85, 56);
-    (void)poom_arduboy_print(F("B:BACK"));
-
+    poom_ui_frame_controls_ex(&frame, "SEL", running ? "STOP" : "START", "EDIT", "BACK");
+    poom_ui_frame_finish(&frame);
     poom_arduboy_display();
 }
 
 /**
- * @brief Internal helper for `menu_apply_lr`.
- *
- * @param[in] delta Parameter passed to the helper.
- * @return void
+ * @brief Start or stop the emulator and record the result for the display.
+ */
+static void menu_toggle_running_(void)
+{
+    if (poom_drone_emul_is_running())
+    {
+        const esp_err_t err = poom_drone_emul_stop();
+        (void)snprintf(s_status, sizeof(s_status), "%s", (err == ESP_OK) ? "Stopped" : "Stop failed");
+        return;
+    }
+    if (poom_drone_is_running())
+    {
+        (void)snprintf(s_status, sizeof(s_status), "Stop scan first");
+        return;
+    }
+    poom_drone_emul_config_t cfg;
+    poom_drone_emul_config_default(&cfg);
+    const esp_err_t err = poom_drone_emul_start(&cfg);
+    (void)snprintf(s_status, sizeof(s_status), "%s", (err == ESP_OK) ? "Running" : "Start failed");
+}
+
+/**
+ * @brief Adjust the selected setting using a directional button.
+ * @param[in] delta Direction of adjustment, negative or positive.
  */
 static void menu_apply_lr_(int delta)
 {
@@ -189,43 +186,21 @@ static void menu_apply_lr_(int delta)
         return;
     }
 
-    if (s_selected == MENU_ITEM_STATE)
-    {
-        if (poom_drone_emul_is_running())
-        {
-            esp_err_t err = poom_drone_emul_stop();
-            (void)snprintf(s_status, sizeof(s_status), (err == ESP_OK) ? "Stopped" : "Stop failed");
-            return;
-        }
-
-        if (poom_drone_is_running())
-        {
-            (void)snprintf(s_status, sizeof(s_status), "Stop scan first");
-            return;
-        }
-
-        poom_drone_emul_config_t cfg;
-        poom_drone_emul_config_default(&cfg);
-        esp_err_t err = poom_drone_emul_start(&cfg);
-        (void)snprintf(s_status, sizeof(s_status), (err == ESP_OK) ? "Running" : "Start failed");
-        return;
-    }
-
     if (s_selected == MENU_ITEM_QTY)
     {
         uint8_t count = 0;
         (void)poom_drone_emul_get_count(&count);
         int next = (int)count + delta;
-        if (next < 1)
+        if (next < MENU_DRONE_EMUL_MIN_COUNT)
         {
-            next = 1;
+            next = MENU_DRONE_EMUL_MIN_COUNT;
         }
-        if (next > 16)
+        if (next > MENU_DRONE_EMUL_MAX_COUNT)
         {
-            next = 16;
+            next = MENU_DRONE_EMUL_MAX_COUNT;
         }
-        (void)poom_drone_emul_set_count((uint8_t)next);
-        (void)snprintf(s_status, sizeof(s_status), "Qty=%u", (unsigned)next);
+        const esp_err_t err = poom_drone_emul_set_count((uint8_t)next);
+        (void)snprintf(s_status, sizeof(s_status), "%s", (err == ESP_OK) ? "" : "Count failed");
         return;
     }
 
@@ -234,12 +209,11 @@ static void menu_apply_lr_(int delta)
         bool ble = false;
         (void)poom_drone_emul_get_ble_enabled(&ble);
         ble = !ble;
-        (void)poom_drone_emul_set_ble_enabled(ble);
-        (void)snprintf(s_status, sizeof(s_status), "BLE=%s", ble ? "ON" : "OFF");
+        const esp_err_t err = poom_drone_emul_set_ble_enabled(ble);
+        (void)snprintf(s_status, sizeof(s_status), "%s", (err == ESP_OK) ? "" : "BLE failed");
         return;
     }
 
-    (void)snprintf(s_status, sizeof(s_status), "Read-only");
 }
 
 /**
@@ -307,6 +281,7 @@ static void menu_task_(void *arg)
 
         if (s_action_requested)
         {
+            menu_toggle_running_();
             s_action_requested = false;
             s_input_dirty = true;
         }
@@ -355,6 +330,16 @@ static void menu_button_cb_(const poom_sbus_msg_t *msg, void *user_ctx)
         menu_request_render_from_input_();
         return;
     }
+    if (s_action_requested)
+    {
+        return;
+    }
+    if (ev.button == BTN_A)
+    {
+        s_action_requested = true;
+        menu_request_render_from_input_();
+        return;
+    }
     if (ev.button == BTN_UP)
     {
         if (s_selected > 0)
@@ -393,8 +378,8 @@ void menu_poom_drone_emul_show(void)
     s_exit_requested = false;
     s_action_requested = false;
     s_input_dirty = false;
-    s_selected = MENU_ITEM_STATE;
-    (void)snprintf(s_status, sizeof(s_status), poom_drone_emul_is_running() ? "Running" : "UD:SEL LR:SET");
+    s_selected = MENU_ITEM_QTY;
+    s_status[0] = '\0';
 
     if (!s_buttons_subscribed)
     {

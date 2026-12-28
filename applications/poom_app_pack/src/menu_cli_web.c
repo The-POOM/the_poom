@@ -26,6 +26,7 @@
 #include "poom_web.h"
 #include "poom_secrets_store.h"
 #include "poom_sbus.h"
+#include "poom_ui_menu.h"
 
 #define POOM_MENU_RESUME_TOPIC "poom/menu/resume"
 
@@ -33,15 +34,23 @@
 #define MENU_CLI_WEB_TASK_STACK (3072U)
 #define MENU_CLI_WEB_TASK_PRIO (4U)
 #define MENU_CLI_WEB_CLI_ENABLED_FOR_MEM_TEST (1U)
+#define MENU_CLI_WEB_URL "http://poom.local"
 
-#define HEADER_H (11)
-#define BOX_Y (12)
-#define BOX_H (40)
-
-#define TEXT_X (4)
-#define ROW0_Y (16)
-#define ROW_STEP (10)
-#define ROW_HILITE_H (9)
+#define MENU_CLI_WEB_TEXT_X (4)
+#define MENU_CLI_WEB_VALUE_X (28)
+#define MENU_CLI_WEB_VALUE_CHARS (16U)
+#define MENU_CLI_WEB_VALUE_PREFIX_CHARS (13)
+#define MENU_CLI_WEB_ROW_FIRST_Y (12)
+#define MENU_CLI_WEB_ROW_STEP (8)
+#define MENU_CLI_WEB_VISIBLE_ROWS (5U)
+#define MENU_CLI_WEB_IP_MAX_CHARS (15U)
+#define MENU_CLI_WEB_IP_BOX_X (3)
+#define MENU_CLI_WEB_IP_BOX_Y (38)
+#define MENU_CLI_WEB_IP_BOX_WIDTH (122)
+#define MENU_CLI_WEB_IP_BOX_HEIGHT (14)
+#define MENU_CLI_WEB_IP_TEXT_Y (40)
+#define MENU_CLI_WEB_IP_SCALE (2)
+#define MENU_CLI_WEB_GLYPH_ROWS (5U)
 
 #ifndef BUTTON_SINGLE_CLICK
 #define BUTTON_SINGLE_CLICK (4U)
@@ -562,54 +571,121 @@ static void menu_cli_web_button_cb_(const poom_sbus_msg_t* msg, void* user_ctx)
 }
 
 /**
- * @brief Draws the current menu state.
+ * @brief Draws a case-sensitive connection value within the display width.
  *
- * @return void
+ * @param[in] y Vertical position of the value before the shared frame layout.
+ * @param[in] label Compact label identifying the value.
+ * @param[in] value SSID or password; long values are visibly truncated.
  */
-static void menu_cli_web_draw_(void)
+static void menu_cli_web_draw_value_(int16_t y, const char* label, const char* value)
 {
-    poom_arduboy_clear();
-    poom_arduboy_set_text_size(1);
+    char visible[MENU_CLI_WEB_VALUE_CHARS + 1U];
 
-    poom_arduboy_set_cursor(43, 2);
-    (void)poom_arduboy_print(F("POOM WEB"));
-    poom_arduboy_fill_rect(0, 0, ARDUBOY_WIDTH, HEADER_H, INVERT);
-
-    poom_arduboy_draw_rect(0, BOX_Y, ARDUBOY_WIDTH, BOX_H, WHITE);
-
-    if (s_menu_cli_web_screen == MENU_CLI_WEB_SCREEN_SELECT)
+    if ((value == NULL) || (value[0] == '\0'))
     {
-        const int16_t y_ap = ROW0_Y;
-        const int16_t y_wifi = (int16_t)(ROW0_Y + ROW_STEP);
-
-        poom_arduboy_set_cursor(TEXT_X, y_ap);
-        (void)poom_arduboy_print(F("Poom AP"));
-
-        poom_arduboy_set_cursor(TEXT_X, y_wifi);
-        (void)poom_arduboy_print(F("Poom STA"));
-
-        if (s_menu_cli_web_selected_mode == MENU_CLI_WEB_MODE_AP)
-        {
-            poom_arduboy_fill_rect(1, (int16_t)(y_ap - 1), ARDUBOY_WIDTH - 2, ROW_HILITE_H, INVERT);
-        }
-        else
-        {
-            poom_arduboy_fill_rect(1, (int16_t)(y_wifi - 1), ARDUBOY_WIDTH - 2, ROW_HILITE_H, INVERT);
-        }
-
-        poom_arduboy_set_cursor(0, 56);
-        (void)poom_arduboy_print(F("A:START"));
-        poom_arduboy_set_cursor(72, 56);
-        (void)poom_arduboy_print(F("B:BACK"));
+        value = "-";
+    }
+    if (strlen(value) > MENU_CLI_WEB_VALUE_CHARS)
+    {
+        (void)snprintf(visible, sizeof(visible), "%.*s...",
+                       MENU_CLI_WEB_VALUE_PREFIX_CHARS, value);
     }
     else
     {
-        char line0[22] = {0};
-        char line1[22] = {0};
-        char line2[22] = {0};
-        char line3[22] = {0};
+        (void)snprintf(visible, sizeof(visible), "%s", value);
+    }
 
-        (void)snprintf(line0, sizeof(line0), "State: %.14s", s_menu_cli_web_status);
+    poom_ui_text_draw(MENU_CLI_WEB_TEXT_X, (int16_t)(y + 1), label, WHITE);
+    poom_arduboy_set_cursor(MENU_CLI_WEB_VALUE_X, y);
+    (void)poom_arduboy_print(visible);
+}
+
+/**
+ * @brief Draw a centered IPv4 address in a highlighted, readable panel.
+ *
+ * @param[in] address IPv4 address, or NULL when unavailable.
+ */
+static void menu_cli_web_draw_ip_(const char* address)
+{
+    char text[MENU_CLI_WEB_IP_MAX_CHARS + 1U];
+    if ((address == NULL) || (address[0] == '\0'))
+    {
+        address = "-";
+    }
+    (void)snprintf(text, sizeof(text), "%.*s", (int)MENU_CLI_WEB_IP_MAX_CHARS, address);
+
+    poom_arduboy_draw_rect(MENU_CLI_WEB_IP_BOX_X, MENU_CLI_WEB_IP_BOX_Y,
+                           MENU_CLI_WEB_IP_BOX_WIDTH, MENU_CLI_WEB_IP_BOX_HEIGHT, WHITE);
+    int16_t x = (int16_t)((ARDUBOY_WIDTH - MENU_CLI_WEB_IP_SCALE * poom_ui_text_width(text)) / 2);
+    for (const char* p = text; *p != '\0'; ++p)
+    {
+        const poom_ui_glyph_t* glyph = poom_ui_glyph_get(*p);
+        if (glyph == NULL)
+        {
+            x = (int16_t)(x + 3 * MENU_CLI_WEB_IP_SCALE);
+            continue;
+        }
+        for (uint8_t row = 0U; row < MENU_CLI_WEB_GLYPH_ROWS; ++row)
+        {
+            for (uint8_t col = 0U; col < glyph->width; ++col)
+            {
+                if (((glyph->rows[row] >> col) & 1U) != 0U)
+                {
+                    poom_arduboy_fill_rect((int16_t)(x + col * MENU_CLI_WEB_IP_SCALE),
+                                           (int16_t)(MENU_CLI_WEB_IP_TEXT_Y + row * MENU_CLI_WEB_IP_SCALE),
+                                           MENU_CLI_WEB_IP_SCALE, MENU_CLI_WEB_IP_SCALE, WHITE);
+                }
+            }
+        }
+        x = (int16_t)(x + (glyph->width + 1) * MENU_CLI_WEB_IP_SCALE);
+    }
+}
+
+/**
+ * @brief Draws the current menu state using the shared POOM UI.
+ */
+static void menu_cli_web_draw_(void)
+{
+    poom_ui_frame_t frame;
+    poom_arduboy_clear();
+    poom_arduboy_set_text_size(1);
+    poom_ui_frame_init(&frame);
+    poom_ui_frame_header(&frame, "POOM WEB");
+
+    if (s_menu_cli_web_screen == MENU_CLI_WEB_SCREEN_SELECT)
+    {
+        static const char* const items[] = {"POOM AP", "POOM STA"};
+        const poom_ui_list_t list = {
+            .items = items,
+            .count = sizeof(items) / sizeof(items[0]),
+            .selected = (size_t)s_menu_cli_web_selected_mode,
+            .visible_rows = MENU_CLI_WEB_VISIBLE_ROWS,
+        };
+        poom_ui_list_draw(&list);
+        poom_ui_frame_controls(&frame, "CHOOSE", "START", "EXIT");
+    }
+    else if (s_menu_cli_web_screen == MENU_CLI_WEB_SCREEN_READY)
+    {
+        const bool ap = (s_menu_cli_web_running_mode == MENU_CLI_WEB_MODE_AP);
+        const char* ssid = ap ? poom_web_get_wifi_ap_ssid() : poom_web_get_wifi_sta_ssid();
+        const char* ip = ap ? poom_web_get_wifi_ap_ip() : s_menu_cli_web_ip;
+        frame.right = ap ? "AP" : "STA";
+        menu_cli_web_draw_value_(MENU_CLI_WEB_ROW_FIRST_Y, "SSID:", ssid);
+        if (ap)
+        {
+            menu_cli_web_draw_value_(MENU_CLI_WEB_ROW_FIRST_Y + MENU_CLI_WEB_ROW_STEP,
+                                     "PASS:", poom_web_get_wifi_ap_password());
+        }
+        poom_ui_text_draw(MENU_CLI_WEB_TEXT_X, MENU_CLI_WEB_ROW_FIRST_Y + 2 * MENU_CLI_WEB_ROW_STEP,
+                          MENU_CLI_WEB_URL, WHITE);
+        menu_cli_web_draw_ip_(ip);
+        poom_ui_frame_controls(&frame, NULL, NULL, "EXIT");
+    }
+    else
+    {
+        char line[22];
+        (void)snprintf(line, sizeof(line), "STATE: %.14s", s_menu_cli_web_status);
+        poom_ui_text_draw(MENU_CLI_WEB_TEXT_X, MENU_CLI_WEB_ROW_FIRST_Y, line, WHITE);
 
         if (s_menu_cli_web_running_mode == MENU_CLI_WEB_MODE_AP)
         {
@@ -617,37 +693,20 @@ static void menu_cli_web_draw_(void)
             const char* pass = poom_web_get_wifi_ap_password();
             const char* ip = poom_web_get_wifi_ap_ip();
 
-            if ((ssid == NULL) || (ssid[0] == '\0'))
-            {
-                ssid = "N/A";
-            }
-            if ((pass == NULL) || (pass[0] == '\0'))
-            {
-                pass = "-";
-            }
             if ((ip == NULL) || (ip[0] == '\0'))
             {
                 ip = "-";
             }
 
-            (void)snprintf(line1, sizeof(line1), "%.8s / %.8s", ssid, pass);
-            (void)snprintf(line2, sizeof(line2), "URL: poom.local");
-            (void)snprintf(line3, sizeof(line3), "IP: %.15s", ip);
-
-            poom_arduboy_set_cursor(TEXT_X, 14);
-            (void)poom_arduboy_print(line0);
-            poom_arduboy_set_cursor(TEXT_X, 22);
-            (void)poom_arduboy_print(line1);
-            poom_arduboy_set_cursor(TEXT_X, 30);
-            (void)poom_arduboy_print(line2);
-            poom_arduboy_set_cursor(TEXT_X, 38);
-            (void)poom_arduboy_print(line3);
+            menu_cli_web_draw_value_(MENU_CLI_WEB_ROW_FIRST_Y + MENU_CLI_WEB_ROW_STEP, "SSID:", ssid);
+            menu_cli_web_draw_value_(MENU_CLI_WEB_ROW_FIRST_Y + 2 * MENU_CLI_WEB_ROW_STEP, "PASS:", pass);
+            poom_ui_text_draw(MENU_CLI_WEB_TEXT_X, MENU_CLI_WEB_ROW_FIRST_Y + 3 * MENU_CLI_WEB_ROW_STEP,
+                              MENU_CLI_WEB_URL, WHITE);
+            (void)snprintf(line, sizeof(line), "IP: %.15s", ip);
+            poom_ui_text_draw(MENU_CLI_WEB_TEXT_X, MENU_CLI_WEB_ROW_FIRST_Y + 4 * MENU_CLI_WEB_ROW_STEP, line, WHITE);
         }
         else
         {
-            poom_arduboy_set_cursor(TEXT_X, ROW0_Y);
-            (void)poom_arduboy_print(line0);
-
             const char* ssid = NULL;
             if ((s_menu_cli_web_screen == MENU_CLI_WEB_SCREEN_STARTING) && (s_menu_cli_web_sta_ssid[0] != '\0'))
             {
@@ -657,28 +716,15 @@ static void menu_cli_web_draw_(void)
             {
                 ssid = poom_web_get_wifi_sta_ssid();
             }
-            if ((ssid == NULL) || (ssid[0] == '\0'))
-            {
-                ssid = "N/A";
-            }
-            (void)snprintf(line1, sizeof(line1), "WiFi: %.15s", ssid);
-            poom_arduboy_set_cursor(TEXT_X, (int16_t)(ROW0_Y + ROW_STEP));
-            (void)poom_arduboy_print(line1);
-            (void)snprintf(line2, sizeof(line2), "IP: %.15s", (s_menu_cli_web_ip[0] != '\0') ? s_menu_cli_web_ip : "-");
-            poom_arduboy_set_cursor(TEXT_X, (int16_t)(ROW0_Y + 2 * ROW_STEP));
-            (void)poom_arduboy_print(line2);
+            menu_cli_web_draw_value_(MENU_CLI_WEB_ROW_FIRST_Y + MENU_CLI_WEB_ROW_STEP, "SSID:", ssid);
+            (void)snprintf(line, sizeof(line), "IP: %.15s", (s_menu_cli_web_ip[0] != '\0') ? s_menu_cli_web_ip : "-");
+            poom_ui_text_draw(MENU_CLI_WEB_TEXT_X, MENU_CLI_WEB_ROW_FIRST_Y + 2 * MENU_CLI_WEB_ROW_STEP, line, WHITE);
+            poom_ui_text_draw(MENU_CLI_WEB_TEXT_X, MENU_CLI_WEB_ROW_FIRST_Y + 3 * MENU_CLI_WEB_ROW_STEP,
+                              s_menu_cli_web_help, WHITE);
         }
-
-        if (s_menu_cli_web_running_mode != MENU_CLI_WEB_MODE_AP)
-        {
-            poom_arduboy_set_cursor(TEXT_X, 44);
-            (void)poom_arduboy_print(s_menu_cli_web_help);
-        }
-
-        poom_arduboy_set_cursor(72, 56);
-        (void)poom_arduboy_print(F("B:BACK"));
+        poom_ui_frame_controls(&frame, NULL, NULL, "EXIT");
     }
-
+    poom_ui_frame_finish(&frame);
     poom_arduboy_display();
 }
 
