@@ -2050,7 +2050,10 @@ chameleon_link_result_t chameleon_link_fetch_fw_version(void)
     return CHAMELEON_LINK_OK;
 }
 
-chameleon_link_result_t chameleon_link_battery(uint8_t *out_pct, uint16_t *out_mv)
+chameleon_link_result_t chameleon_link_battery(uint8_t *out_pct, uint16_t *out_mv,
+                                               chameleon_link_progress_cb_t progress,
+                                               chameleon_link_cancel_cb_t cancel,
+                                               void *ctx)
 {
     uint8_t resp[8];
     uint16_t status = 0U;
@@ -2062,7 +2065,7 @@ chameleon_link_result_t chameleon_link_battery(uint8_t *out_pct, uint16_t *out_m
     {
         return CHAMELEON_LINK_ERR_NO_MEM;
     }
-    r = cham_open_(NULL, NULL, NULL);
+    r = cham_open_(progress, cancel, ctx);
     if(r != CHAMELEON_LINK_OK)
     {
         return r;

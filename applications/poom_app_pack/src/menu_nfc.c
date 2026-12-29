@@ -6869,6 +6869,45 @@ static void menu_nfc_cham_rename_save_run_(void)
     menu_nfc_set_info_return_(line1, line2, MENU_NFC_STATE_CHAM_MANAGE);
 }
 
+/*
+ * Interim "searching for the Chameleon" screen for DEVICE, matching what READ
+ * SLOT / SLOTS / REMOTE SCAN already show. The Chameleon Ultra only advertises
+ * while awake, so the second line tells the user to press its button; without
+ * this screen DEVICE looked frozen for the whole connect timeout. B cancels
+ * (the button task sets s_menu_nfc_scan_cancel_requested), which unwinds
+ * cham_open_() and powers the BLE radio back down via chameleon_link_close().
+ */
+static void menu_nfc_draw_cham_searching_(const char* line, uint16_t step, uint16_t total)
+{
+    uint8_t fill_w = 0U;
+
+    menu_nfc_ui_begin_("DEVICE");
+    poom_ui_text_draw(4, 18, (line != NULL) ? line : "Searching", WHITE);
+    poom_ui_text_draw(4, 27, "Press Chameleon btn", WHITE);
+
+    poom_arduboy_draw_rect(MENU_NFC_BUSY_BAR_X, MENU_NFC_BUSY_BAR_Y, MENU_NFC_BUSY_BAR_W, MENU_NFC_BUSY_BAR_H, WHITE);
+    if((total > 0U) && (step > 0U))
+    {
+        if(step > total)
+        {
+            step = total;
+        }
+        fill_w = (uint8_t)(((uint16_t)(MENU_NFC_BUSY_BAR_W - 2) * step) / total);
+        if(fill_w > 0U)
+        {
+            poom_arduboy_fill_rect(MENU_NFC_BUSY_BAR_X + 1, MENU_NFC_BUSY_BAR_Y + 1,
+                                   fill_w, MENU_NFC_BUSY_BAR_H - 2, WHITE);
+        }
+    }
+    menu_nfc_ui_finish_(NULL, NULL, "CANCEL", 0, 1);
+}
+
+static void menu_nfc_cham_device_progress_(const char* line, uint8_t step, uint8_t total, void* ctx)
+{
+    (void)ctx;
+    menu_nfc_draw_cham_searching_(line, step, total);
+}
+
 /** Runs in the UI task: reads the Chameleon's battery, then shows device status. */
 static void menu_nfc_cham_device_run_(void)
 {
@@ -6879,7 +6918,8 @@ static void menu_nfc_cham_device_run_(void)
     poom_nfc_emulator_stop();
     s_cham_link_used = true;
     s_cham_batt_ok = false;
-    result = chameleon_link_battery(&s_cham_batt_pct, &s_cham_batt_mv);
+    result = chameleon_link_battery(&s_cham_batt_pct, &s_cham_batt_mv,
+                                    menu_nfc_cham_device_progress_, menu_nfc_cham_cancel_, NULL);
     s_menu_nfc_scan_cancel_requested = false;
 
     if(result == CHAMELEON_LINK_CANCELLED)
@@ -7203,7 +7243,10 @@ static void menu_nfc_draw_cham_menu_(void)
     }
     else
     {
-        poom_ui_frame_controls_ex(&s_menu_nfc_ui, "CHOOSE", "SELECT", "MOVE", "BACK");
+        /* Four controls have to share the 122 px footer: the long "CHOOSE" and
+         * "SELECT" left no gap, so "MOVE" ran into its neighbours. Short verbs
+         * (same convention as the other 4-control menus) give each room. */
+        poom_ui_frame_controls_ex(&s_menu_nfc_ui, "SEL", "OPEN", "MOVE", "BACK");
     }
     poom_ui_frame_finish(&s_menu_nfc_ui);
     poom_arduboy_display();
@@ -8804,7 +8847,7 @@ static void menu_nfc_ui_task_(void *arg)
                 case MENU_NFC_STATE_CHAM_MANAGE_ACT:      menu_nfc_draw_busy_progress_("SLOTS", "Saving", 0U, 2U); break;
                 case MENU_NFC_STATE_CHAM_RENAME_KB:       poom_ui_keyboard_draw(&s_cham_kb); break;
                 case MENU_NFC_STATE_CHAM_RENAME_SAVE:     menu_nfc_draw_busy_progress_("RENAME", "Saving name", 0U, 2U); break;
-                case MENU_NFC_STATE_CHAM_DEVICE_LOAD:     menu_nfc_draw_busy_progress_("DEVICE", "Reading", 0U, 2U); break;
+                case MENU_NFC_STATE_CHAM_DEVICE_LOAD:     menu_nfc_draw_cham_searching_("Starting", 0U, 4U); break;
                 case MENU_NFC_STATE_CHAM_DEVICE:          menu_nfc_draw_cham_device_(); break;
                 default:
                     s_state = MENU_NFC_STATE_MAIN;
