@@ -7243,10 +7243,11 @@ static void menu_nfc_draw_cham_menu_(void)
     }
     else
     {
-        /* Four controls have to share the 122 px footer: the long "CHOOSE" and
-         * "SELECT" left no gap, so "MOVE" ran into its neighbours. Short verbs
-         * (same convention as the other 4-control menus) give each room. */
-        poom_ui_frame_controls_ex(&s_menu_nfc_ui, "SEL", "OPEN", "MOVE", "BACK");
+        /* Four controls share the 122 px footer: the full "CHOOSE"/"SELECT"
+         * left no gap, so "MOVE" ran into its neighbours. Keep the menu's
+         * CHOOSE/SELECT wording but abbreviate A to "SEL" so the four fit with
+         * a ~4 px gap each. */
+        poom_ui_frame_controls_ex(&s_menu_nfc_ui, "CHOOSE", "SEL", "MOVE", "BACK");
     }
     poom_ui_frame_finish(&s_menu_nfc_ui);
     poom_arduboy_display();
