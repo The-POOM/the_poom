@@ -904,6 +904,16 @@ static void action_nfc_(void)
     menu_nfc_show();
 }
 
+/**
+ * @brief Internal helper for the top-level Chameleon Console entry.
+ */
+static void action_chameleon_(void)
+{
+    detach_menu_();
+    vTaskDelay(pdMS_TO_TICKS(180U));
+    menu_nfc_show_chameleon();
+}
+
 static void action_picopass_(void)
 {
     detach_menu_();
@@ -1349,6 +1359,7 @@ static const poom_menu_item_t s_apps_zen[] = {
 //    {"TONE", action_tone_},
     {"CONTROL", action_control_music_},
     {"NFC", action_nfc_},
+    {"CHAMELEON CONSOLE", action_chameleon_},
     {"PICOPASS", action_picopass_},
     {"IR UNIV", action_ir_universal_},
     {"IR DISCOVERY", action_ir_identify_},

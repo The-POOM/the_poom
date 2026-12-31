@@ -13,6 +13,7 @@ extern "C" {
  * @return void
  */
 void menu_nfc_show(void);
+void menu_nfc_show_chameleon(void);
 
 #ifdef __cplusplus
 }

@@ -124,6 +124,7 @@ set(MODULES
     # Applications
     poom_cli
     poom_app_pack
+    poom_chameleon_link
     poom_breakout
     poom_menu
     poom_nfc
@@ -217,6 +218,7 @@ set(POOM_THIRD_PARTY_DIRS
 set(POOM_APPLICATION_DIRS
     ${CMAKE_SOURCE_DIR}/applications/poom_cli
     ${CMAKE_SOURCE_DIR}/applications/poom_app_pack
+    ${CMAKE_SOURCE_DIR}/applications/poom_chameleon_link
     ${CMAKE_SOURCE_DIR}/applications/poom_breakout
     ${CMAKE_SOURCE_DIR}/applications/poom_menu
     ${CMAKE_SOURCE_DIR}/applications/poom_nfc
